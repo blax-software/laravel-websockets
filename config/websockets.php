@@ -101,6 +101,26 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Shutdown: running fork children
+    |--------------------------------------------------------------------------
+    |
+    | When the server stops (SIGTERM, websockets:restart, websocket:steer
+    | restart), message children that are still running get SIGTERM, then
+    | SIGKILL once the grace period is over, and are reaped. A child that
+    | outlived the server used to keep running as an orphan (and, before
+    | children closed their copy of the listening socket, kept the port bound).
+    |
+    | Long-running handlers that must clean up can install their own SIGTERM
+    | handler inside the child; everything else simply dies on SIGTERM.
+    |
+    */
+    'shutdown' => [
+        'terminate_children' => env('WEBSOCKET_SHUTDOWN_TERMINATE_CHILDREN', true),
+        'child_grace_seconds' => (float) env('WEBSOCKET_SHUTDOWN_CHILD_GRACE', 2.0),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Broadcast Socket Settings
     |--------------------------------------------------------------------------
     |

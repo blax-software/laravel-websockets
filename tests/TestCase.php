@@ -132,6 +132,13 @@ abstract class TestCase extends Orchestra
 
     protected function tearDown(): void
     {
+        // A test that ran websockets:serve and stopped its loop directly never
+        // reached the shutdown, so the broadcast socket file stayed in /tmp and
+        // made ws_available() true for every later test.
+        if ($this->app && $this->app->bound(\BlaxSoftware\LaravelWebSockets\Broadcast\BroadcastSocketServer::class)) {
+            $this->app->make(\BlaxSoftware\LaravelWebSockets\Broadcast\BroadcastSocketServer::class)->stop();
+        }
+
         parent::tearDown();
 
         if ($this->server) {

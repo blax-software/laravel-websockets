@@ -11,6 +11,7 @@ use BlaxSoftware\LaravelWebSockets\Ipc\SocketPairIpc;
 use BlaxSoftware\LaravelWebSockets\Server\Loggers\ConnectionLogger;
 use BlaxSoftware\LaravelWebSockets\Server\Loggers\HttpLogger;
 use BlaxSoftware\LaravelWebSockets\Server\Loggers\WebSocketsLogger;
+use BlaxSoftware\LaravelWebSockets\Server\ChildProcesses;
 use BlaxSoftware\LaravelWebSockets\ServerFactory;
 use BlaxSoftware\LaravelWebSockets\Services\WebsocketService;
 use Illuminate\Console\Command;
@@ -520,12 +521,40 @@ class StartServer extends Command
             return 0;
         }
 
-        $reaped = 0;
-        while (($pid = pcntl_waitpid(-1, $status, WNOHANG)) > 0) {
-            $reaped++;
+        // Also drops each reaped child from the list terminateChildren() stops.
+        return ChildProcesses::reapExited();
+    }
+
+    /**
+     * Stop the fork-per-message children that are still running.
+     *
+     * A child outlives the server otherwise: the ATC engine in learn-atc blocks
+     * its child for up to two hours, kept the listening port bound and made the
+     * restarted server fail with EADDRINUSE (#2465). Running children get
+     * SIGTERM, then SIGKILL after the grace period, and are reaped. Blocks the
+     * loop for at most the grace period plus one second; only called while
+     * shutting down.
+     */
+    protected function terminateChildren(): void
+    {
+        if (! config('websockets.shutdown.terminate_children', true)) {
+            return;
         }
 
-        return $reaped;
+        try {
+            $grace = max(0.0, (float) config('websockets.shutdown.child_grace_seconds', 2.0));
+            $running = ChildProcesses::count();
+            $stats = ChildProcesses::terminateAll($grace);
+
+            if ($stats['terminated'] > 0 || $stats['killed'] > 0 || $stats['remaining'] > 0) {
+                \Log::channel('websocket')->info('Stopped fork children on shutdown', $stats + [
+                    'tracked' => $running,
+                    'grace_seconds' => $grace,
+                ]);
+            }
+        } catch (\Throwable $e) {
+            \Log::channel('websocket')->warning('Stopping fork children on shutdown failed: ' . $e->getMessage());
+        }
     }
 
     /**
@@ -907,6 +936,12 @@ class StartServer extends Command
                     ->setConsoleOutput($this->output)
                     ->createServer();
 
+                // Forked message children close their inherited copy of this
+                // socket, so none of them can keep the port bound (#2465).
+                if (! ChildProcesses::registerListener($this->server->socket)) {
+                    \Log::channel('websocket')->warning('Could not find the listening socket; forked children will keep it open.');
+                }
+
                 break;
             } catch (\RuntimeException $e) {
                 $isAddrInUse = str_contains($e->getMessage(), 'EADDRINUSE')
@@ -992,10 +1027,10 @@ class StartServer extends Command
         // Stop the broadcast socket server
         $this->stopBroadcastSocket();
 
-        // Reap any already-exited fork children before we exit so they are not
-        // handed to PID 1 as orphans (still-running children are unavoidably
-        // reparented and reaped by the container init/supervisord).
+        // Reap the children that already exited, then stop and reap the ones
+        // still running, so none is handed to PID 1 as an orphan.
         $this->reapChildren();
+        $this->terminateChildren();
 
         $this->loop->stop();
     }
@@ -1069,9 +1104,10 @@ class StartServer extends Command
         // Stop the broadcast socket server
         $this->stopBroadcastSocket();
 
-        // Reap any already-exited fork children before we exit (see
+        // Reap and stop the fork children before we exit (see
         // triggerHardShutdown).
         $this->reapChildren();
+        $this->terminateChildren();
 
         $this->loop->stop();
     }

@@ -12,6 +12,8 @@ use BlaxSoftware\LaravelWebSockets\Contracts\ChannelManager;
 use BlaxSoftware\LaravelWebSockets\Events\ConnectionClosed;
 use BlaxSoftware\LaravelWebSockets\Events\NewConnection;
 use BlaxSoftware\LaravelWebSockets\Ipc\SocketPairIpc;
+use BlaxSoftware\LaravelWebSockets\Server\ChildFatalErrorGuard;
+use BlaxSoftware\LaravelWebSockets\Server\ChildProcesses;
 use BlaxSoftware\LaravelWebSockets\Websocket\MockConnectionSocketPair;
 use BlaxSoftware\LaravelWebSockets\Server\Exceptions\ConnectionsOverCapacity;
 use BlaxSoftware\LaravelWebSockets\Server\Exceptions\OriginNotAllowed;
@@ -582,6 +584,91 @@ class Handler implements MessageComponentInterface
     }
 
     /**
+     * Arm a shutdown-time reply in this message child for a fatal error (#1462).
+     *
+     * Fatal errors (out of memory, E_ERROR, ...) skip the catch block in
+     * forkWithSocketPair(), so the child used to exit without any frame and the
+     * client waited forever. The frame is encoded now, while memory is still
+     * available; at shutdown the guard only writes it. Same shape as the
+     * controller's catch-all error frame (Controller::send_error()).
+     */
+    protected function guardChildAgainstFatalErrors(SocketPairIpc $ipc, Channel $channel, array $message): ChildFatalErrorGuard
+    {
+        $frame = static::fatalErrorFrame($message, $channel->getName());
+
+        return ChildFatalErrorGuard::register(static function () use ($ipc, $frame): void {
+            $ipc->sendToParent($frame);
+        });
+    }
+
+    /**
+     * The `:error` frame a message child sends when it dies of a fatal error.
+     */
+    protected static function fatalErrorFrame(array $message, ?string $channelName): string
+    {
+        return json_encode([
+            'event' => ($message['event'] ?? 'unknown') . ':error',
+            'data' => [
+                'message' => 'Internal server error',
+                'meta' => [
+                    // The application's own fatal handler (Laravel's
+                    // HandleExceptions) runs before the guard and reports it.
+                    'reported' => true,
+                    'fatal' => true,
+                ],
+            ],
+            'channel' => $message['channel'] ?? $channelName,
+        ]);
+    }
+
+    /**
+     * Answer the client for a message child that died without replying: killed
+     * by a signal (kernel OOM killer, server shutdown) or a fatal error its own
+     * guard could not report (#1462). Runs in the event loop: must not throw.
+     */
+    protected function replyForCrashedChild(
+        ConnectionInterface $connection,
+        Channel $channel,
+        array $message,
+        int $pid,
+        int $status
+    ): void {
+        $event = $message['event'] ?? 'unknown';
+        $stoppedByShutdown = ChildProcesses::isTerminating();
+
+        try {
+            $exit = pcntl_wifsignaled($status)
+                ? 'signal ' . pcntl_wtermsig($status)
+                : 'exit code ' . pcntl_wexitstatus($status);
+
+            $context = ['event' => $event, 'pid' => $pid, 'exit' => $exit];
+
+            if ($stoppedByShutdown) {
+                Log::channel('websocket')->info('Message child stopped by the server shutdown before replying', $context);
+            } else {
+                Log::channel('websocket')->error('Message child died without replying', $context);
+            }
+        } catch (\Throwable) {
+            // Logging must never break the event loop.
+        }
+
+        try {
+            $connection->send(json_encode([
+                'event' => $event . ':error',
+                'data' => [
+                    'message' => $stoppedByShutdown ? 'Server is restarting' : 'Internal server error',
+                    'meta' => [
+                        'reported' => false,
+                    ],
+                ],
+                'channel' => $message['channel'] ?? $channel->getName(),
+            ]));
+        } catch (\Throwable) {
+            // The connection may already be gone.
+        }
+    }
+
+    /**
      * Fork with event-driven socket pair IPC (no polling!)
      * Parent is notified INSTANTLY when child sends data
      *
@@ -626,6 +713,16 @@ class Handler implements MessageComponentInterface
         if ($pid === 0) {
             // === CHILD PROCESS ===
             $ipc->setupChild();
+
+            // Close this child's copy of the server's listening socket (a child
+            // that outlived the server kept the port bound, #2465), forget the
+            // parent's child bookkeeping and restore default signal handling,
+            // so the parent's shutdown can SIGTERM this child.
+            ChildProcesses::prepareChild($this->channelManager->loop);
+
+            // A fatal error skips every catch block below; answer the client
+            // from a shutdown function instead (#1462).
+            $fatalGuard = $this->guardChildAgainstFatalErrors($ipc, $channel, $message);
 
             // Hot reload: clear all caches for fresh code loading (only in dev mode)
             $this->hotReloadChild();
@@ -691,6 +788,11 @@ class Handler implements MessageComponentInterface
                     $this->channelManager
                 );
 
+                // The controller has answered (or chose not to). A fatal error
+                // in the deferred callbacks or the session save below must not
+                // send a second, contradicting frame.
+                $fatalGuard->disarm();
+
                 \Illuminate\Container\Container::getInstance()
                     ->make(\Illuminate\Support\Defer\DeferredCallbackCollection::class)
                     ->invokeWhen(fn($callback) => true);
@@ -698,6 +800,9 @@ class Handler implements MessageComponentInterface
                 // Persist session changes to Redis before exit
                 $session->save();
             } catch (\Throwable $e) {
+                // This catch sends its own error frame.
+                $fatalGuard->disarm();
+
                 // Send error via socket pair
                 $ipc->sendToParent(json_encode([
                     'event' => $message['event'] . ':error',
@@ -755,6 +860,16 @@ class Handler implements MessageComponentInterface
         }
 
         // === PARENT PROCESS ===
+        // Track the child so the shutdown can stop it (#2465), and answer the
+        // client in its place should it die without replying (#1462).
+        $outcome = new ChildMessageOutcome(
+            (string) ($message['event'] ?? ''),
+            function (int $status) use ($connection, $channel, $message, $pid) {
+                $this->replyForCrashedChild($connection, $channel, $message, $pid, $status);
+            }
+        );
+        ChildProcesses::track($pid, $message['event'] ?? null, [$outcome, 'exited']);
+
         // Setup event-driven reading - NO POLLING!
         $startTime = microtime(true);
 
@@ -764,8 +879,9 @@ class Handler implements MessageComponentInterface
             // uncaught throwable here would propagate up through ExtEvLoop and
             // crash the entire WebSocket server (supervisor would then restart
             // it, dropping every connected client). We must catch and log.
-            function ($data) use ($connection, $message, $startTime) {
+            function ($data) use ($connection, $message, $startTime, $outcome) {
                 try {
+                    $outcome->frameReceived($data);
                     $this->handleChildData($connection, $message, $data);
                 } catch (\Throwable $e) {
                     Log::channel('websocket')->error('handleChildData failed: ' . $e->getMessage(), [
@@ -802,17 +918,19 @@ class Handler implements MessageComponentInterface
             },
             // onClose callback - child process ended.
             // Same isolation rules apply: must not throw out of the loop.
-            function () {
+            function () use ($outcome) {
                 try {
+                    // Every frame the child sent has been handled by now.
+                    $outcome->streamClosed();
+
                     // Reap ALL exited fork children, not just one. onClose fires on
                     // socket EOF, which can precede the child's actual process exit —
                     // so this call often reaps the *previous* message's child (or
                     // nothing yet) rather than this one. Draining in a loop keeps
                     // zombies from accumulating between messages; StartServer's
                     // SIGCHLD + periodic reaper is the idle/straggler backstop.
-                    while (pcntl_waitpid(-1, $status, WNOHANG) > 0) {
-                        // reaped one child
-                    }
+                    // Each reap also clears the child from the shutdown list.
+                    ChildProcesses::reapExited();
 
                     // Free up a child slot and process any queued messages.
                     // NOTE: this decrement is per-child-SOCKET (one onClose per

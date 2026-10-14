@@ -30,6 +30,17 @@ Consequences — internalize these, they change how you write handlers:
   cache. Each child gets a *fresh* DB connection and purged Redis/cache singletons.
 - **Concurrency is capped** by `config('websockets.max_concurrent_children')` (protects
   MySQL `max_connections`); excess messages queue in memory and run as children free up.
+- **A child never outlives the server.** Right after fork the child closes its copy of the
+  listening socket and gets default signal handling back; on shutdown the server SIGTERMs
+  running children, SIGKILLs them after `websockets.shutdown.child_grace_seconds` (default 2)
+  and reaps them (`src/Server/ChildProcesses.php`). A handler that blocks for minutes (an
+  engine loop) is killed on every restart, so keep its state in Redis/DB and let a later
+  message take over. Opt out with `websockets.shutdown.terminate_children = false`.
+- **A child that dies still answers.** A fatal error (out of memory, E_ERROR) sends
+  `<event>:error` with `meta.fatal = true` from a shutdown function
+  (`src/Server/ChildFatalErrorGuard.php`); a child that dies with no reply at all (killed by a
+  signal, or the shutdown function never ran) gets `<event>:error` from the parent
+  (`src/Websocket/ChildMessageOutcome.php`).
 
 ---
 
@@ -324,7 +335,8 @@ migrated to real queued **Jobs** (which also get retry semantics + show up in to
 | Out-of-band broadcast/whisper + tracking | `src/Services/WebsocketService.php`, `src/Broadcast/BroadcastClient.php` |
 | Per-connection store | `src/Websocket/ConnectionSession.php` |
 | Canonical handler example | `src/Websocket/Controllers/ExampleController.php` |
-| Config (introspection, hot_reload, max_concurrent_children, broadcast_socket) | `config/websockets.php` |
+| Config (introspection, hot_reload, max_concurrent_children, shutdown, broadcast_socket) | `config/websockets.php` |
+| Child lifecycle: shutdown kill, listener close, fatal-error reply | `src/Server/ChildProcesses.php`, `src/Server/ChildFatalErrorGuard.php`, `src/Websocket/ChildMessageOutcome.php` |
 
 **Frontend counterpart:** the client side of this protocol (how `:progress`/`:response`/`:error`
 are consumed) is documented in `@blax-software/networking`'s `AGENTS.md`.
