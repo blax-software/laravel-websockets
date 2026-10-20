@@ -28,6 +28,9 @@ Consequences — internalize these, they change how you write handlers:
   known hazard; prefer a real queued **Job** for anything heavy or that must survive.
 - **State does not carry over between messages** except via `wsSession()` (§6) or the
   cache. Each child gets a *fresh* DB connection and purged Redis/cache singletons.
+- **Each child reseeds `mt_rand`** (`ChildProcesses::reseedRandom()`), so `rand()`,
+  `array_rand()` and `shuffle()` differ per message. Without it every child continues
+  the parent's generator state and draws the same numbers.
 - **Concurrency is capped** by `config('websockets.max_concurrent_children')` (protects
   MySQL `max_connections`); excess messages queue in memory and run as children free up.
 - **A child never outlives the server.** Right after fork the child closes its copy of the

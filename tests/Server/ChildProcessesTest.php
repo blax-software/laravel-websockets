@@ -236,6 +236,66 @@ class ChildProcessesTest extends TestCase
         $this->assertTrue($ticked);
     }
 
+    public function test_children_that_ran_prepare_child_draw_different_random_numbers()
+    {
+        // learn-atc #3088: question.random served the same two questions in
+        // turn, because every message child picked the same array_rand() index.
+        $draws = $this->childDraws(6, function () {
+            ChildProcesses::prepareChild();
+        });
+
+        $this->assertCount(6, $draws);
+        $this->assertGreaterThan(1, count(array_unique($draws)), 'Every child drew ' . $draws[0] . '.');
+    }
+
+    public function test_children_that_did_not_reseed_draw_the_same_random_numbers()
+    {
+        // The failure mode the fix removes: proves the test above is meaningful.
+        $draws = $this->childDraws(6, function () {
+            // inherits the parent's Mersenne Twister state
+        });
+
+        $this->assertCount(6, $draws);
+        $this->assertCount(1, array_unique($draws));
+    }
+
+    /**
+     * Seed the Mersenne Twister in this process, as the server does once it
+     * has drawn any mt_rand() (react/dns does for its query ids), then fork
+     * $children children that run $setup and report one array_rand() pick.
+     *
+     * @return int[]
+     */
+    private function childDraws(int $children, callable $setup): array
+    {
+        mt_rand();
+        $pool = range(1, 1000);
+        $draws = [];
+
+        for ($i = 0; $i < $children; $i++) {
+            $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+
+            $pid = pcntl_fork();
+            $this->assertNotSame(-1, $pid, 'fork failed');
+
+            if ($pid === 0) {
+                fclose($pair[0]);
+                $setup();
+                fwrite($pair[1], $pool[array_rand($pool)] . "\n");
+                $this->exitChild(0);
+            }
+
+            $this->spawned[] = $pid;
+            fclose($pair[1]);
+            stream_set_timeout($pair[0], 5);
+            $draws[] = (int) trim((string) fgets($pair[0]));
+            fclose($pair[0]);
+            pcntl_waitpid($pid, $status);
+        }
+
+        return $draws;
+    }
+
     /**
      * Fork a child that runs $setup, tells the parent it is ready, then waits
      * to be killed.

@@ -213,8 +213,9 @@ final class ChildProcesses
      * Run in a freshly forked child, before any handler code.
      *
      * Closes the child's copy of every registered listening socket, forgets
-     * the parent's child bookkeeping (siblings are not this child's children)
-     * and gives the server's signals their default dispositions back.
+     * the parent's child bookkeeping (siblings are not this child's children),
+     * gives the server's signals their default dispositions back and reseeds
+     * the random number generator.
      *
      * @return int number of listening sockets closed
      */
@@ -226,8 +227,25 @@ final class ChildProcesses
         self::$terminating = false;
 
         self::restoreDefaultSignals();
+        self::reseedRandom();
 
         return $closed;
+    }
+
+    /**
+     * Give this process its own Mersenne Twister seed.
+     *
+     * A forked child inherits the parent's generator state. Once the server
+     * has drawn a single mt_rand() (react/dns does for every DNS query id),
+     * every message child continues from the same state, so mt_rand(), rand(),
+     * array_rand(), shuffle() and str_shuffle() return the same values in each
+     * one (learn-atc #3088: question.random served the same two questions in
+     * turn). random_int() and random_bytes() use the OS CSPRNG and are not
+     * affected.
+     */
+    public static function reseedRandom(): void
+    {
+        mt_srand();
     }
 
     /**
