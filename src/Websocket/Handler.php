@@ -28,6 +28,8 @@ use Ratchet\ConnectionInterface;
 use Ratchet\RFC6455\Messaging\MessageInterface;
 use Ratchet\WebSocket\MessageComponentInterface;
 
+use function React\Async\await;
+
 class Handler implements MessageComponentInterface
 {
     /**
@@ -299,12 +301,18 @@ class Handler implements MessageComponentInterface
             $this->generateSocketId($connection);
             $this->establishConnection($connection);
             $this->initializeAppConnection($connection);
-        } catch (UnknownAppKey $e) {
+        } catch (ExceptionsWebSocketException $e) {
+            // Unknown app key (4001) or disallowed origin (4009): tell the
+            // client why and drop the socket. It never joined the app, so it
+            // must not stay open half set up.
             Log::channel('websocket')->error('Root level error: ' . $e->getMessage(), [
                 'file' => $e->getFile(),
                 'line' => $e->getLine(),
                 'trace' => $e->getTraceAsString(),
             ]);
+
+            $connection->send(json_encode($e->getPayload()));
+            $connection->close();
         }
     }
 
@@ -313,6 +321,13 @@ class Handler implements MessageComponentInterface
      */
     public function onClose(ConnectionInterface $connection): void
     {
+        // A connection refused in onOpen (unknown app key, disallowed origin,
+        // no new connections accepted) has no app or socket id and joined
+        // nothing, so there is nothing to clean up.
+        if (!isset($connection->app, $connection->socketId)) {
+            return;
+        }
+
         unset($this->rejectedSubscriptions[$connection->socketId]);
 
         $this->authenticateConnection($connection, null);
@@ -1276,13 +1291,13 @@ class Handler implements MessageComponentInterface
 
         $appKey = $query->get('appKey');
 
-        if (! $app = App::findByKey($appKey)) {
+        // findByKey() returns a promise, and a promise object is always truthy:
+        // wait for the App it resolves to (ConfigAppManager resolves at once).
+        if (! $app = await(App::findByKey($appKey))) {
             throw new UnknownAppKey($appKey);
         }
 
-        $app->then(function ($app) use ($connection) {
-            $connection->app = $app;
-        });
+        $connection->app = $app;
 
         return $this;
     }
