@@ -25,6 +25,11 @@ interface AppManager
     /**
      * Get app by app key.
      *
+     * The WebSocket handler reads the result inside onOpen, on the server's
+     * event loop, so the returned promise must already be settled (resolved
+     * with the App or null, or rejected). A still pending promise refuses the
+     * connection.
+     *
      * @param  string  $appKey
      * @return PromiseInterface
      */

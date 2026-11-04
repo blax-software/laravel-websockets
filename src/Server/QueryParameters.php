@@ -44,13 +44,16 @@ class QueryParameters
     }
 
     /**
-     * Get a specific query parameter.
+     * Get a specific query parameter. A missing parameter, or one sent as an
+     * array (`?appKey[]=x`), reads as an empty string.
      *
      * @param  string  $name
      * @return string
      */
     public function get(string $name): string
     {
-        return $this->all()[$name] ?? '';
+        $value = $this->all()[$name] ?? '';
+
+        return is_string($value) ? $value : '';
     }
 }

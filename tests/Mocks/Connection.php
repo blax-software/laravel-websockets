@@ -49,13 +49,22 @@ class Connection implements ConnectionInterface
     }
 
     /**
+     * The close code passed to close(), if any.
+     *
+     * @var int|null
+     */
+    public $closeCode = null;
+
+    /**
      * Mark the connection as closed.
      *
+     * @param  int|null  $code
      * @return void
      */
-    public function close()
+    public function close($code = null)
     {
         $this->closed = true;
+        $this->closeCode = $code;
     }
 
     /**

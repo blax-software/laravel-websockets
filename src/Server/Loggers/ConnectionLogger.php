@@ -56,18 +56,20 @@ class ConnectionLogger extends Logger implements ConnectionInterface
     }
 
     /**
-     * Close the connection.
+     * Close the connection. Passes a close code and reason on to the
+     * wrapped connection (WsConnection::close($code, $reason)).
      *
+     * @param  mixed  ...$arguments
      * @return void
      */
-    public function close()
+    public function close(...$arguments)
     {
         $socketId = $this->connection->socketId ?? null;
         $appId = $this->connection->app->id ?? null;
 
         $this->warn("[{$appId}][{$socketId}] Closing connection");
 
-        $this->connection->close();
+        $this->connection->close(...$arguments);
     }
 
     /**

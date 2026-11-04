@@ -28,8 +28,6 @@ use Ratchet\ConnectionInterface;
 use Ratchet\RFC6455\Messaging\MessageInterface;
 use Ratchet\WebSocket\MessageComponentInterface;
 
-use function React\Async\await;
-
 class Handler implements MessageComponentInterface
 {
     /**
@@ -316,17 +314,50 @@ class Handler implements MessageComponentInterface
             $this->establishConnection($connection);
             $this->initializeAppConnection($connection);
         } catch (ExceptionsWebSocketException $e) {
-            // Unknown app key (4001) or disallowed origin (4009): tell the
-            // client why and drop the socket. It never joined the app, so it
-            // must not stay open half set up.
-            Log::channel('websocket')->error('Root level error: ' . $e->getMessage(), [
+            // Unknown app key (4001) or disallowed origin (4009): a client
+            // misconfiguration, not a server fault. Tell the client why and
+            // close with the same code (4000-4099 tells Pusher-style clients
+            // not to reconnect). The key is client input: keep it in the
+            // JSON-encoded context, never in the log line itself.
+            Log::channel('websocket')->warning('Connection refused', [
+                'code' => $e->getCode(),
+                'reason' => $e->getMessage(),
+            ]);
+
+            $code = (int) $e->getCode();
+            $this->refuseConnection($connection, $e->getPayload(), $code >= 4000 && $code <= 4999 ? $code : 1008);
+        } catch (\Throwable $e) {
+            // Anything else (a TypeError, an app manager that rejects or never
+            // settles) must not leave onOpen: Ratchet only catches \Exception,
+            // so an Error here would stop the whole server.
+            Log::channel('websocket')->error('Opening the connection failed: ' . $e->getMessage(), [
+                'exception' => get_class($e),
                 'file' => $e->getFile(),
                 'line' => $e->getLine(),
                 'trace' => $e->getTraceAsString(),
             ]);
 
-            $connection->send(json_encode($e->getPayload()));
-            $connection->close();
+            $this->refuseConnection($connection, [
+                'event' => 'websocket.error',
+                'data' => [
+                    'message' => 'Internal server error',
+                    'code' => 1011,
+                ],
+            ], 1011);
+        }
+    }
+
+    /**
+     * Send the refusal frame and close the socket with $closeCode. The socket
+     * never joined the app, so it must not stay open half set up.
+     */
+    protected function refuseConnection(ConnectionInterface $connection, array $payload, int $closeCode): void
+    {
+        try {
+            $connection->send(json_encode($payload));
+            $connection->close($closeCode);
+        } catch (\Throwable) {
+            // The peer is already gone.
         }
     }
 
@@ -1305,9 +1336,37 @@ class Handler implements MessageComponentInterface
 
         $appKey = $query->get('appKey');
 
-        // findByKey() returns a promise, and a promise object is always truthy:
-        // wait for the App it resolves to (ConfigAppManager resolves at once).
-        if (! $app = await(App::findByKey($appKey))) {
+        // findByKey() returns a promise, and a promise object is always
+        // truthy: read the App it settles with. Settle it here instead of
+        // await(): onOpen runs on the server's event loop, and awaiting a
+        // pending promise would run that loop again from inside a fiber.
+        // ConfigAppManager resolves at once; a custom AppManager must too.
+        $app = null;
+        $settled = false;
+        $failure = null;
+
+        App::findByKey($appKey)->then(
+            function ($found) use (&$app, &$settled) {
+                $app = $found;
+                $settled = true;
+            },
+            function ($reason) use (&$failure, &$settled) {
+                $failure = $reason;
+                $settled = true;
+            }
+        );
+
+        if ($failure !== null) {
+            throw $failure instanceof \Throwable
+                ? $failure
+                : new \RuntimeException('The app lookup for this connection failed.');
+        }
+
+        if (! $settled) {
+            throw new \RuntimeException('The app manager must settle findByKey() synchronously.');
+        }
+
+        if (! $app) {
             throw new UnknownAppKey($appKey);
         }
 
