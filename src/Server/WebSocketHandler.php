@@ -50,7 +50,15 @@ class WebSocketHandler implements MessageComponentInterface
             return $connection->close();
         }
 
-        $this->verifyAppKey($connection)
+        try {
+            $verified = $this->verifyAppKey($connection);
+        } catch (\Throwable $exception) {
+            $this->refuseConnection($connection, $exception);
+
+            return;
+        }
+
+        $verified
             ->then(function () use ($connection) {
                 try {
                     $this->verifyOrigin($connection)
@@ -71,11 +79,41 @@ class WebSocketHandler implements MessageComponentInterface
                         NewConnection::dispatch($connection->app->id, $connection->socketId);
                     }
                 } catch (WebSocketException $exception) {
-                    $this->onError($connection, $exception);
+                    // Disallowed origin (4009): refuse, don't leave it open.
+                    $this->refuseConnection($connection, $exception);
                 }
             }, function ($exception) use ($connection) {
-                $this->onError($connection, $exception);
+                $this->refuseConnection($connection, $exception);
             });
+    }
+
+    /**
+     * Report why the connection is refused (websocket.error for a
+     * WebSocketException) and close it: with the exception's 4xxx code, or
+     * 1011 for anything else. A socket that failed to open joined nothing
+     * and must not stay open.
+     *
+     * @param  \Ratchet\ConnectionInterface  $connection
+     * @param  mixed  $exception
+     * @return void
+     */
+    protected function refuseConnection(ConnectionInterface $connection, $exception): void
+    {
+        if (! $exception instanceof Exception) {
+            $exception = new \RuntimeException(
+                $exception instanceof \Throwable ? $exception->getMessage() : 'Opening the connection failed.'
+            );
+        }
+
+        $this->onError($connection, $exception);
+
+        $code = $exception instanceof WebSocketException ? (int) $exception->getCode() : 0;
+
+        try {
+            $connection->close($code >= 4000 && $code <= 4999 ? $code : 1011);
+        } catch (\Throwable) {
+            // The peer is already gone.
+        }
     }
 
     /**
@@ -220,11 +258,15 @@ class WebSocketHandler implements MessageComponentInterface
                 if (! $app) {
                     $this->wsLog('error', "Unknown app key: '{$appKey}'. Check that PUSHER_APP_KEY in .env matches the key used by the frontend. Configured apps: " . implode(', ', array_map(fn($a) => $a['key'] ?? 'null', config('websockets.apps', []))));
                     $deferred->reject(new Exceptions\UnknownAppKey($appKey));
+
+                    return;
                 }
 
                 $connection->app = $app;
 
                 $deferred->resolve();
+            }, function ($reason) use ($deferred) {
+                $deferred->reject($reason);
             });
 
         return $deferred->promise();
