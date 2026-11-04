@@ -122,12 +122,17 @@ class WebSocketHandler implements MessageComponentInterface
             return;
         }
 
-        // Client events (whisper) — must start with "client-"
+        // Client events (whisper) — must start with "client-". Only a
+        // subscribed member of the channel may send them.
         if (Str::startsWith($event, 'client-')) {
+            if (! $connection->app->clientMessagesEnabled) {
+                return;
+            }
+
             $channel = $payload->channel ?? ($payload->data->channel ?? null);
-            if ($channel) {
+            if (is_string($channel) && $channel !== '') {
                 $ch = $this->channelManager->find($connection->app->id, $channel);
-                if ($ch) {
+                if ($ch && $ch->hasConnection($connection)) {
                     $ch->broadcastToEveryoneExcept(
                         $payload,
                         $connection->socketId,

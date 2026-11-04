@@ -492,6 +492,97 @@ class HandlerLifecycleTest extends TestCase
     }
 
     // =========================================================================
+    // Client events (client-*)
+    // =========================================================================
+
+    /**
+     * @dataProvider clientEventChannels
+     */
+    public function test_non_member_cannot_send_client_events(string $channelName, bool $refusedFirst)
+    {
+        $this->app['config']->set('websockets.apps.0.enable_client_messages', true);
+
+        $member = $this->joinChannel($channelName);
+
+        $intruder = $this->newConnection();
+        $this->wsHandler->onOpen($intruder);
+
+        if ($refusedFirst) {
+            $this->wsHandler->onMessage($intruder, new Mocks\Message([
+                'event' => 'websocket.subscribe',
+                'data' => ['auth' => 'TestKey:invalid-signature', 'channel' => $channelName],
+            ]));
+            $this->assertSubscriptionRefused($intruder, $channelName);
+        }
+
+        $member->resetEvents();
+        $intruder->resetEvents();
+
+        $this->wsHandler->onMessage($intruder, new Mocks\Message([
+            'event' => 'client-forged',
+            'data' => ['text' => 'from outside'],
+            'channel' => $channelName,
+        ]));
+
+        $member->assertNotSentEvent('client-forged');
+
+        // One reply, the refusal; the frame goes no further.
+        $this->assertCount(1, $intruder->sentData);
+        $this->assertSame('client-forged:error', $intruder->sentData[0]['event']);
+        $this->assertSame('Subscription not established', $intruder->sentData[0]['data']['message']);
+        $this->assertFalse($this->channelManager->find('1234', $channelName)->hasConnection($intruder));
+    }
+
+    /**
+     * @dataProvider clientEventChannels
+     */
+    public function test_member_client_events_reach_the_other_members(string $channelName)
+    {
+        $this->app['config']->set('websockets.apps.0.enable_client_messages', true);
+
+        $sender = $this->joinChannel($channelName);
+        $receiver = $this->joinChannel($channelName);
+        $sender->resetEvents();
+        $receiver->resetEvents();
+
+        $this->wsHandler->onMessage($sender, new Mocks\Message([
+            'event' => 'client-typing',
+            'data' => ['text' => 'hi'],
+            'channel' => $channelName,
+        ]));
+
+        $receiver->assertSentEvent('client-typing', ['data' => ['text' => 'hi'], 'channel' => $channelName]);
+        $sender->assertNotSentEvent('client-typing');
+        $sender->assertNotSentEvent('client-typing:error');
+    }
+
+    public static function clientEventChannels(): array
+    {
+        return [
+            'public' => ['public-channel', false],
+            'private' => ['private-test', true],
+            'private-encrypted' => ['private-encrypted-test', true],
+            'presence' => ['presence-test', true],
+        ];
+    }
+
+    private function joinChannel(string $channelName): Mocks\Connection
+    {
+        if (str_starts_with($channelName, 'presence-')) {
+            return $this->newPresenceConnection($channelName, [
+                'user_id' => random_int(1, 1000000),
+                'user_info' => ['name' => 'Rick'],
+            ]);
+        }
+
+        if (str_starts_with($channelName, 'private-')) {
+            return $this->newPrivateConnection($channelName);
+        }
+
+        return $this->newActiveConnection([$channelName]);
+    }
+
+    // =========================================================================
     // Presence channel subscribe/unsubscribe
     // =========================================================================
 

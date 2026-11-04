@@ -218,8 +218,11 @@ class Handler implements MessageComponentInterface
         // Decode message (we already have payload string)
         $messageArray = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
 
-        // Handle protocol messages (client-* broadcasts)
-        $this->handleProtocolMessage($message, $connection, $messageArray);
+        // Client events (client-*) are relayed or refused here and never
+        // reach a controller.
+        if ($this->handleProtocolMessage($message, $connection, $messageArray)) {
+            return;
+        }
 
         unset($this->rejectedSubscriptions[$connection->socketId]);
 
@@ -268,34 +271,58 @@ class Handler implements MessageComponentInterface
     /**
      * Handle pusher protocol messages (formerly in PusherMessageFactory)
      * Inlined for performance - avoids object creation
+     *
+     * Returns true when the frame was a client event and is done with:
+     * relayed to the other members, or refused with an `:error` frame.
      */
     private function handleProtocolMessage(
         MessageInterface $message,
         ConnectionInterface $connection,
         array $messageArray
-    ): void {
+    ): bool {
         $event = $messageArray['event'] ?? '';
 
         // Check for client- broadcast messages
-        if (strpos($event, 'client-') === 0) {
-            if (!$connection->app->clientMessagesEnabled) {
-                return;
-            }
-
-            $channelName = $messageArray['channel'] ?? null;
-            if (!$channelName) {
-                return;
-            }
-
-            $channel = $this->channelManager->find($connection->app->id, $channelName);
-            if ($channel) {
-                $channel->broadcastToEveryoneExcept(
-                    (object) $messageArray,
-                    $connection->socketId,
-                    $connection->app->id
-                );
-            }
+        if (!is_string($event) || strpos($event, 'client-') !== 0) {
+            return false;
         }
+
+        if (!$connection->app->clientMessagesEnabled) {
+            return false;
+        }
+
+        $channelName = $messageArray['channel'] ?? null;
+        if (!$channelName || !is_string($channelName)) {
+            return false;
+        }
+
+        // Only a subscribed member may send client events to a channel.
+        // Otherwise any socket, even one whose private or presence subscribe
+        // was refused, could push frames to every member. A tracked socket
+        // counts as subscribed (see shouldRejectMessage()).
+        $channel = $this->channelManager->find($connection->app->id, $channelName);
+        $isMember = $channel?->hasConnection($connection)
+            || isset($this->channel_connections[$channelName][$connection->socketId]);
+
+        if (!$channel || !$isMember) {
+            $connection->send(json_encode([
+                'event' => $event . ':error',
+                'data' => [
+                    'message' => 'Subscription not established',
+                ],
+                'channel' => $channelName,
+            ]));
+
+            return true;
+        }
+
+        $channel->broadcastToEveryoneExcept(
+            (object) $messageArray,
+            $connection->socketId,
+            $connection->app->id
+        );
+
+        return true;
     }
 
     public function onOpen(ConnectionInterface $connection): void
