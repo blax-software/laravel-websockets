@@ -695,6 +695,33 @@ class HandlerLifecycleTest extends TestCase
         $response = collect($connection->sentData)->firstWhere('event', 'websocket.subscribe:response');
         $this->assertNotNull($response);
         $this->assertEquals('Success', $response['data']['message']);
+        $this->assertSame('websocket', $response['channel']);
+    }
+
+    public function test_responses_to_concurrent_subscribes_name_their_channel()
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['channel' => 'websocket'],
+        ]));
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['auth' => 'TestKey:invalid-signature', 'channel' => 'private-test'],
+        ]));
+
+        $replies = collect($connection->sentData)
+            ->filter(fn ($frame) => str_starts_with($frame['event'] ?? '', 'websocket.subscribe:'))
+            ->map(fn ($frame) => [$frame['event'], $frame['channel'] ?? null])
+            ->values()
+            ->all();
+
+        $this->assertSame([
+            ['websocket.subscribe:response', 'websocket'],
+            ['websocket.subscribe:error', 'private-test'],
+        ], $replies);
     }
 
     public function test_unsubscribe_gets_response_suffix()
@@ -709,6 +736,7 @@ class HandlerLifecycleTest extends TestCase
 
         $response = collect($connection->sentData)->firstWhere('event', 'websocket.unsubscribe:response');
         $this->assertNotNull($response);
+        $this->assertSame('websocket', $response['channel']);
     }
 
     // =========================================================================

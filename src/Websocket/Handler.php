@@ -504,12 +504,21 @@ class Handler implements MessageComponentInterface
             return false;
         }
 
-        $connection->send(json_encode([
+        $response = [
             'event' => $event . ':response',
             'data' => [
                 'message' => 'Success',
             ],
-        ]));
+        ];
+
+        // Name the channel, as the :error reply to a refused subscribe does,
+        // so a client with several subscribes in flight can match the reply.
+        $channelName = $message['channel'] ?? ($message['data']['channel'] ?? null);
+        if (is_string($channelName) && $channelName !== '') {
+            $response['channel'] = $channelName;
+        }
+
+        $connection->send(json_encode($response));
         return true;
     }
 
