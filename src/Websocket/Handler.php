@@ -1656,21 +1656,19 @@ class Handler implements MessageComponentInterface
 
         unset($this->channel_connections[$channel_name][$socketId]);
 
-        // Pre-compute active channels once
-        $activeChannels = array_keys($this->channel_connections);
-
         if (empty($this->channel_connections[$channel_name])) {
             unset($this->channel_connections[$channel_name]);
 
-            // Buffer delete and update - can be batched
+            // Buffer delete and update - can be batched. Read the active
+            // channels after the unset, or the emptied one stays listed.
             $this->bufferCacheDelete('ws_channel_connections_' . $channel_name);
-            $this->bufferCacheWrite('ws_active_channels', $activeChannels);
+            $this->bufferCacheWrite('ws_active_channels', array_keys($this->channel_connections));
             return;
         }
 
         // Buffer these writes
         $this->bufferCacheWrite('ws_channel_connections_' . $channel_name, array_keys($this->channel_connections[$channel_name]));
-        $this->bufferCacheWrite('ws_active_channels', $activeChannels);
+        $this->bufferCacheWrite('ws_active_channels', array_keys($this->channel_connections));
     }
 
     protected function setRequest($message, $connection)
@@ -1790,6 +1788,14 @@ class Handler implements MessageComponentInterface
     protected function bufferCacheWrite(string $key, $value): void
     {
         $this->cacheWriteBuffer[$key] = $value;
+
+        // The flush deletes after it writes: a write must cancel a delete of
+        // the same key buffered earlier in the tick (a channel emptied and
+        // joined again), or the new value is lost.
+        if ($this->cacheDeleteBuffer) {
+            $this->cacheDeleteBuffer = array_values(array_diff($this->cacheDeleteBuffer, [$key]));
+        }
+
         $this->scheduleCacheFlush();
     }
 

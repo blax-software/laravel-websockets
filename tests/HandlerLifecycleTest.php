@@ -842,6 +842,57 @@ class HandlerLifecycleTest extends TestCase
         $this->assertTrue($channel->hasConnection($conn2));
     }
 
+    public function test_last_unsubscribe_drops_the_channel_from_active_channels()
+    {
+        $connection = $this->newActiveConnection(['lonely-channel', 'other-channel']);
+        $this->flushHandlerCacheBuffer();
+        $this->assertContains('lonely-channel', WebsocketService::getActiveChannels());
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.unsubscribe',
+            'data' => ['channel' => 'lonely-channel'],
+        ]));
+        $this->flushHandlerCacheBuffer();
+
+        $this->assertNotContains('lonely-channel', WebsocketService::getActiveChannels());
+        $this->assertContains('other-channel', WebsocketService::getActiveChannels());
+        $this->assertSame([], WebsocketService::getChannelConnections('lonely-channel'));
+    }
+
+    public function test_refused_resubscribe_of_the_last_socket_drops_the_channel_from_active_channels()
+    {
+        $connection = $this->newPrivateConnection('private-test');
+        $this->channelManager->find('1234', 'private-test')->unsubscribe($connection);
+        $this->flushHandlerCacheBuffer();
+        $this->assertContains('private-test', WebsocketService::getActiveChannels());
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['auth' => 'TestKey:invalid-signature', 'channel' => 'private-test'],
+        ]));
+        $this->flushHandlerCacheBuffer();
+
+        $this->assertNotContains('private-test', WebsocketService::getActiveChannels());
+    }
+
+    public function test_channel_emptied_and_joined_in_one_tick_keeps_its_cache_entry()
+    {
+        $first = $this->newActiveConnection(['busy-channel']);
+        $this->flushHandlerCacheBuffer();
+
+        // Same loop tick: the last socket leaves, another one joins. The
+        // buffered delete used to run after the buffered write.
+        $this->wsHandler->onMessage($first, new Mocks\Message([
+            'event' => 'websocket.unsubscribe',
+            'data' => ['channel' => 'busy-channel'],
+        ]));
+        $second = $this->newActiveConnection(['busy-channel']);
+        $this->flushHandlerCacheBuffer();
+
+        $this->assertSame([$second->socketId], WebsocketService::getChannelConnections('busy-channel'));
+        $this->assertContains('busy-channel', WebsocketService::getActiveChannels());
+    }
+
     // =========================================================================
     // Message without app context
     // =========================================================================
