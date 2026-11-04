@@ -25,4 +25,19 @@ class PrivateChannel extends Channel
 
         return parent::subscribe($connection, $payload);
     }
+
+    /**
+     * Check a subscribe signature without joining the channel, for a socket
+     * that is already on it but was never admitted through subscribe().
+     *
+     * @param  \Ratchet\ConnectionInterface  $connection
+     * @param  \stdClass  $payload
+     * @return void
+     *
+     * @throws InvalidSignature
+     */
+    public function verifySubscription(ConnectionInterface $connection, stdClass $payload): void
+    {
+        $this->verifySignature($connection, $payload);
+    }
 }

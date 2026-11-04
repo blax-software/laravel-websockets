@@ -147,6 +147,19 @@ class Channel
     }
 
     /**
+     * Drop the connection from the subscribers list, without the leave
+     * events unsubscribe() sends. For a socket that was stored without
+     * subscribing.
+     *
+     * @param  \Ratchet\ConnectionInterface  $connection
+     * @return void
+     */
+    public function removeConnection(ConnectionInterface $connection): void
+    {
+        unset($this->connections[$connection->socketId]);
+    }
+
+    /**
      * Broadcast a payload to the subscribed connections.
      *
      * @param  string|int  $appId

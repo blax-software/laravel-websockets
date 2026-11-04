@@ -239,7 +239,21 @@ class Handler implements MessageComponentInterface
             return;
         }
 
+        // The auth step, and consumer overrides of it, call saveConnection()
+        // on the channel they get. An unsubscribe frame passes
+        // shouldRejectMessage() without membership, so that put the socket
+        // on a private or presence channel it never signed for, or back on
+        // the channel it just left. Membership changes only through
+        // subscribe and unsubscribe: undo whatever the auth step added.
+        // (The channel is still passed, because overrides call
+        // $channel->saveConnection() without a null check.)
+        $wasMember = (bool) $channel?->hasConnection($connection);
+
         $this->authenticateConnection($connection, $channel, $messageArray);
+
+        if ($channel && !$wasMember && $channel->hasConnection($connection)) {
+            $channel->removeConnection($connection);
+        }
 
         // Only log in debug mode to reduce I/O
         if (self::$debug ??= (bool) config('app.debug')) {
@@ -1438,19 +1452,29 @@ class Handler implements MessageComponentInterface
         ConnectionInterface $connection,
         array $message
     ): void {
-        if (!$channel->hasConnection($connection)) {
-            try {
-                $channel->subscribe($connection, (object) ($message['data'] ?? []));
-            } catch (\Throwable $e) {
-                // Private and presence channels admit a socket only once its
-                // signature checks out (InvalidSignature otherwise).
-                if ($channel instanceof PrivateChannel) {
-                    $this->rejectSubscription($channel, $channel_name, $connection, $message, $e);
-                    return;
-                }
+        $payload = (object) ($message['data'] ?? []);
 
-                // Public channels need no authorization: track the socket as before.
+        try {
+            if (!$channel->hasConnection($connection)) {
+                $channel->subscribe($connection, $payload);
+            } elseif (
+                $channel instanceof PrivateChannel
+                && !isset($this->channel_connections[$channel_name][$connection->socketId])
+            ) {
+                // On the channel but never admitted by a subscribe here (a
+                // hook called saveConnection()): check the signature before
+                // the socket is tracked and kept there.
+                $channel->verifySubscription($connection, $payload);
             }
+        } catch (\Throwable $e) {
+            // Private and presence channels admit a socket only once its
+            // signature checks out (InvalidSignature otherwise).
+            if ($channel instanceof PrivateChannel) {
+                $this->rejectSubscription($channel, $channel_name, $connection, $message, $e);
+                return;
+            }
+
+            // Public channels need no authorization: track the socket as before.
         }
 
         // Record the socket only once it is on the channel, so neither
@@ -1612,7 +1636,9 @@ class Handler implements MessageComponentInterface
 
         $connection->user = $cached_auth['type']::find($cached_auth['id']);
 
-        if ($channel) {
+        // Refresh the stored connection, never add one: joining a channel
+        // goes through subscribe() and its signature check.
+        if ($channel?->hasConnection($connection)) {
             $channel->saveConnection($connection);
         }
     }
@@ -1624,7 +1650,7 @@ class Handler implements MessageComponentInterface
         }
 
         $connection->user = false;
-        if ($channel) {
+        if ($channel?->hasConnection($connection)) {
             $channel->saveConnection($connection);
         }
     }

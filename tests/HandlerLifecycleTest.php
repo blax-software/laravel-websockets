@@ -2,7 +2,12 @@
 
 namespace BlaxSoftware\LaravelWebSockets\Test;
 
+use BlaxSoftware\LaravelWebSockets\Channels\Channel;
+use BlaxSoftware\LaravelWebSockets\Channels\PresenceChannel;
+use BlaxSoftware\LaravelWebSockets\Channels\PrivateChannel;
 use BlaxSoftware\LaravelWebSockets\Services\WebsocketService;
+use BlaxSoftware\LaravelWebSockets\Websocket\Handler;
+use Ratchet\ConnectionInterface;
 
 /**
  * Comprehensive tests for the full WebSocket Handler lifecycle.
@@ -227,8 +232,208 @@ class HandlerLifecycleTest extends TestCase
     {
         return [
             'private' => ['private-test'],
+            'private-encrypted' => ['private-encrypted-test'],
             'presence' => ['presence-test'],
         ];
+    }
+
+    /**
+     * @dataProvider authorizedChannels
+     */
+    public function test_unsubscribe_as_first_frame_does_not_join_the_channel(string $channelName)
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        // The first non-ping frame runs the full auth step, which used to
+        // saveConnection() the socket onto the frame's channel.
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.unsubscribe',
+            'channel' => $channelName,
+        ]));
+
+        $this->assertNotOnChannel($connection, $channelName);
+        $this->assertUnsignedSubscribeIsRefused($connection, $channelName);
+    }
+
+    /**
+     * @dataProvider authorizedChannels
+     */
+    public function test_unsubscribe_after_refused_subscribe_does_not_join_the_channel(string $channelName)
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        // The refused frame ends before the auth step, so the unsubscribe
+        // after it is still the connection's first auth.
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['auth' => 'TestKey:invalid-signature', 'channel' => $channelName],
+        ]));
+        $this->assertSubscriptionRefused($connection, $channelName);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.unsubscribe',
+            'data' => ['channel' => $channelName],
+        ]));
+
+        $this->assertNotOnChannel($connection, $channelName);
+        $this->assertUnsignedSubscribeIsRefused($connection, $channelName);
+    }
+
+    /**
+     * @dataProvider authorizedChannels
+     */
+    public function test_unsubscribe_after_auth_reset_does_not_join_the_channel(string $channelName)
+    {
+        $connection = $this->newActiveConnection(['public-channel']);
+
+        // C:RESET from a child (logout) clears authLoaded: the next frame
+        // runs the full auth step again.
+        unset($connection->authLoaded);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.unsubscribe',
+            'channel' => $channelName,
+        ]));
+
+        $this->assertNotOnChannel($connection, $channelName);
+        $this->assertTrue($this->channelManager->find('1234', 'public-channel')->hasConnection($connection));
+    }
+
+    /**
+     * @dataProvider authorizedChannels
+     */
+    public function test_auth_override_that_saves_the_connection_does_not_join_the_channel(string $channelName)
+    {
+        // Consumer handlers override authenticateConnection() and call
+        // $channel->saveConnection() themselves, some without a null check.
+        $this->wsHandler = new class($this->channelManager) extends Handler {
+            protected function authenticateConnection(
+                ConnectionInterface $connection,
+                PrivateChannel|Channel|PresenceChannel|null $channel,
+                $message = []
+            ) {
+                $channel->saveConnection($connection);
+
+                parent::authenticateConnection($connection, $channel, $message);
+            }
+        };
+
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.unsubscribe',
+            'channel' => $channelName,
+        ]));
+
+        $response = collect($connection->sentData)->firstWhere('event', 'websocket.unsubscribe:response');
+        $this->assertEquals('Success', $response['data']['message'] ?? null);
+        $this->assertNotOnChannel($connection, $channelName);
+        $this->assertUnsignedSubscribeIsRefused($connection, $channelName);
+    }
+
+    public function test_unsubscribe_on_the_first_auth_frame_leaves_a_public_channel()
+    {
+        $connection = $this->newActiveConnection(['public-channel']);
+        unset($connection->authLoaded);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.unsubscribe',
+            'channel' => 'public-channel',
+        ]));
+
+        // The auth step used to put the socket straight back.
+        $this->assertNotOnChannel($connection, 'public-channel');
+    }
+
+    /**
+     * @dataProvider authorizedChannels
+     */
+    public function test_unsigned_subscribe_of_a_socket_saved_on_the_channel_is_refused(string $channelName)
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        // A hook (e.g. a consumer's authenticateConnection override) saved
+        // the socket on the channel without a subscribe.
+        $this->channelManager->findOrCreate('1234', $channelName)->saveConnection($connection);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['channel' => $channelName],
+        ]));
+
+        $this->assertSubscriptionRefused($connection, $channelName);
+    }
+
+    public function test_signed_subscribe_of_a_socket_saved_on_the_channel_is_tracked()
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+        $this->channelManager->findOrCreate('1234', 'private-test')->saveConnection($connection);
+
+        $this->wsHandler->onMessage($connection, new Mocks\SignedMessage([
+            'event' => 'websocket.subscribe',
+            'data' => ['channel' => 'private-test'],
+        ], $connection, 'private-test'));
+
+        $response = collect($connection->sentData)->firstWhere('event', 'websocket.subscribe:response');
+        $this->assertEquals('Success', $response['data']['message'] ?? null);
+        $this->assertTrue($this->channelManager->find('1234', 'private-test')->hasConnection($connection));
+        $this->assertArrayHasKey($connection->socketId, $this->handlerChannelConnections()['private-test']);
+    }
+
+    public function test_repeated_unsigned_subscribe_of_a_member_stays_a_no_op()
+    {
+        $connection = $this->newPrivateConnection('private-test');
+        $connection->resetEvents();
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['channel' => 'private-test'],
+        ]));
+
+        $response = collect($connection->sentData)->firstWhere('event', 'websocket.subscribe:response');
+        $this->assertEquals('Success', $response['data']['message'] ?? null);
+        $connection->assertNotSentEvent('websocket.subscribe:error');
+        $this->assertTrue($this->channelManager->find('1234', 'private-test')->hasConnection($connection));
+    }
+
+    /**
+     * The socket is not on the channel, not tracked by the handler, not listed
+     * in the cache, and does not receive what the channel broadcasts.
+     */
+    private function assertNotOnChannel(Mocks\Connection $connection, string $channelName): void
+    {
+        $channel = $this->channelManager->find('1234', $channelName);
+        $this->assertFalse((bool) $channel?->hasConnection($connection), 'Socket must not be on the channel');
+        $this->assertArrayNotHasKey($connection->socketId, $this->handlerChannelConnections()[$channelName] ?? []);
+
+        $this->flushHandlerCacheBuffer();
+        $this->assertNotContains($connection->socketId, WebsocketService::getChannelConnections($channelName));
+
+        $connection->resetEvents();
+        $channel?->broadcast('1234', (object) ['event' => 'secret.event', 'channel' => $channelName, 'data' => []], false);
+        $connection->assertNotSentEvent('secret.event');
+    }
+
+    /**
+     * A subscribe without a signature is refused and leaves the socket off the
+     * channel (it used to be laundered into a tracked subscription).
+     */
+    private function assertUnsignedSubscribeIsRefused(Mocks\Connection $connection, string $channelName): void
+    {
+        $connection->resetEvents();
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['channel' => $channelName],
+        ]));
+
+        $this->assertSubscriptionRefused($connection, $channelName);
+        $this->assertNotOnChannel($connection, $channelName);
     }
 
     public function test_valid_subscribe_after_rejected_signature_succeeds()
