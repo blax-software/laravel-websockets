@@ -22,8 +22,12 @@ class PrivateChannelTest extends TestCase
         $this->wsHandler->onOpen($connection);
         $this->wsHandler->onMessage($connection, $message);
 
-        // Invalid signature should be silently rejected — no subscription_succeeded sent
-        $connection->assertNotSentEvent('websocket_internal.subscription_succeeded');
+        // One frame: refused with an error, not on the channel, not tracked.
+        $this->assertSubscriptionRefused($connection, 'private-channel');
+        $this->assertNotContains(
+            'private-channel',
+            \BlaxSoftware\LaravelWebSockets\Services\WebsocketService::getActiveChannels()
+        );
     }
 
     public function test_connect_to_private_channel_with_valid_signature()

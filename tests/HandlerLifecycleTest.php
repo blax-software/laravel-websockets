@@ -165,8 +165,125 @@ class HandlerLifecycleTest extends TestCase
 
         $this->wsHandler->onMessage($connection, $message);
 
-        // Invalid signature is silently caught — no subscription_succeeded
-        $connection->assertNotSentEvent('websocket_internal.subscription_succeeded');
+        // One frame: refused with an error, not on the channel, not tracked.
+        $this->assertSubscriptionRefused($connection, 'private-test');
+        $this->assertNotContains('private-test', WebsocketService::getActiveChannels());
+    }
+
+    public function test_subscribe_to_presence_channel_with_invalid_signature_is_rejected()
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => [
+                'auth' => 'TestKey:invalid-signature',
+                'channel' => 'presence-test',
+                'channel_data' => json_encode(['user_id' => 1, 'user_info' => ['name' => 'Rick']]),
+            ],
+        ]));
+
+        $this->assertSubscriptionRefused($connection, 'presence-test');
+        $this->assertNotContains('presence-test', WebsocketService::getActiveChannels());
+    }
+
+    /**
+     * @dataProvider authorizedChannels
+     */
+    public function test_message_after_rejected_subscribe_does_not_resubscribe(string $channelName)
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['auth' => 'TestKey:invalid-signature', 'channel' => $channelName],
+        ]));
+        $connection->resetEvents();
+
+        // An unrelated message on the channel used to re-add the socket
+        // through shouldRejectMessage()'s auto-resubscribe.
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'app.someAction',
+            'data' => ['test' => true],
+            'channel' => $channelName,
+        ]));
+
+        $error = collect($connection->sentData)->firstWhere('event', 'app.someAction:error');
+        $this->assertNotNull($error);
+        $this->assertEquals('Subscription not established', $error['data']['message']);
+
+        $channel = $this->channelManager->find('1234', $channelName);
+        $this->assertFalse($channel->hasConnection($connection));
+        $this->assertArrayNotHasKey($connection->socketId, $this->handlerChannelConnections()[$channelName] ?? []);
+
+        // And it does not receive what the channel broadcasts.
+        $channel->broadcast('1234', (object) ['event' => 'secret.event', 'channel' => $channelName, 'data' => []], false);
+        $connection->assertNotSentEvent('secret.event');
+    }
+
+    public static function authorizedChannels(): array
+    {
+        return [
+            'private' => ['private-test'],
+            'presence' => ['presence-test'],
+        ];
+    }
+
+    public function test_valid_subscribe_after_rejected_signature_succeeds()
+    {
+        $connection = $this->newConnection();
+        $this->wsHandler->onOpen($connection);
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['auth' => 'TestKey:invalid-signature', 'channel' => 'private-test'],
+        ]));
+        $this->assertSubscriptionRefused($connection, 'private-test');
+        $connection->resetEvents();
+
+        $this->wsHandler->onMessage($connection, new Mocks\SignedMessage([
+            'event' => 'websocket.subscribe',
+            'data' => ['channel' => 'private-test'],
+        ], $connection, 'private-test'));
+
+        $connection->assertSentEvent('websocket_internal.subscription_succeeded');
+        $response = collect($connection->sentData)->firstWhere('event', 'websocket.subscribe:response');
+        $this->assertEquals('Success', $response['data']['message'] ?? null);
+
+        $this->assertTrue($this->channelManager->find('1234', 'private-test')->hasConnection($connection));
+        $this->flushHandlerCacheBuffer();
+        $this->assertContains($connection->socketId, WebsocketService::getChannelConnections('private-test'));
+    }
+
+    public function test_rejected_resubscribe_drops_the_earlier_tracking()
+    {
+        $connection = $this->newPrivateConnection('private-test');
+        $channel = $this->channelManager->find('1234', 'private-test');
+        $this->assertTrue($channel->hasConnection($connection));
+
+        // The socket drops off the channel (e.g. removeObsoleteConnections)
+        // while the handler still tracks it.
+        $channel->unsubscribe($connection);
+        $this->assertArrayHasKey($connection->socketId, $this->handlerChannelConnections()['private-test']);
+        $connection->resetEvents();
+
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'websocket.subscribe',
+            'data' => ['auth' => 'TestKey:invalid-signature', 'channel' => 'private-test'],
+        ]));
+
+        $this->assertSubscriptionRefused($connection, 'private-test');
+
+        // With the tracking gone, the next message cannot re-admit the socket.
+        $this->wsHandler->onMessage($connection, new Mocks\Message([
+            'event' => 'app.someAction',
+            'data' => [],
+            'channel' => 'private-test',
+        ]));
+        $this->assertFalse($channel->hasConnection($connection));
+        $connection->assertSentEvent('app.someAction:error');
     }
 
     // =========================================================================

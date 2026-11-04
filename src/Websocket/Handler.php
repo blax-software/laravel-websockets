@@ -37,6 +37,12 @@ class Handler implements MessageComponentInterface
     protected array $channel_connections = [];
 
     /**
+     * Sockets whose subscribe on the current frame was refused and already
+     * answered with an `:error` frame. Structure: [socket_id => true]
+     */
+    protected array $rejectedSubscriptions = [];
+
+    /**
      * Cache write buffer for batching operations
      * Reduces file I/O when multiple rapid requests occur
      */
@@ -215,7 +221,17 @@ class Handler implements MessageComponentInterface
         // Handle protocol messages (client-* broadcasts)
         $this->handleProtocolMessage($message, $connection, $messageArray);
 
+        unset($this->rejectedSubscriptions[$connection->socketId]);
+
         $channel = $this->handleChannelSubscriptions($messageArray, $connection);
+
+        // handleSubscription() refused the subscribe and already sent its
+        // :error frame. Stop here: no Success reply, and shouldRejectMessage()
+        // must not get the chance to add the socket to the channel.
+        if (isset($this->rejectedSubscriptions[$connection->socketId])) {
+            unset($this->rejectedSubscriptions[$connection->socketId]);
+            return;
+        }
 
         if ($this->shouldRejectMessage($channel, $connection, $messageArray)) {
             return;
@@ -297,6 +313,8 @@ class Handler implements MessageComponentInterface
      */
     public function onClose(ConnectionInterface $connection): void
     {
+        unset($this->rejectedSubscriptions[$connection->socketId]);
+
         $this->authenticateConnection($connection, null);
 
         if (isset($connection->remoteAddress)) {
@@ -1405,34 +1423,68 @@ class Handler implements MessageComponentInterface
         ConnectionInterface $connection,
         array $message
     ): void {
-        $socketId = $connection->socketId;
+        if (!$channel->hasConnection($connection)) {
+            try {
+                $channel->subscribe($connection, (object) ($message['data'] ?? []));
+            } catch (\Throwable $e) {
+                // Private and presence channels admit a socket only once its
+                // signature checks out (InvalidSignature otherwise).
+                if ($channel instanceof PrivateChannel) {
+                    $this->rejectSubscription($channel, $channel_name, $connection, $message, $e);
+                    return;
+                }
 
-        if (!isset($this->channel_connections[$channel_name])) {
-            $this->channel_connections[$channel_name] = [];
+                // Public channels need no authorization: track the socket as before.
+            }
         }
 
-        if (!isset($this->channel_connections[$channel_name][$socketId])) {
-            $this->channel_connections[$channel_name][$socketId] = true;
+        // Record the socket only once it is on the channel, so neither
+        // shouldRejectMessage() nor the ws_channel_connections_* cache can
+        // count a socket whose subscribe failed.
+        $this->trackChannelConnection($channel_name, $connection->socketId);
+    }
 
-            // Only update cache if connection was actually added (avoid redundant writes)
-            // Pre-compute array_keys once for both updates
-            $channelSockets = array_keys($this->channel_connections[$channel_name]);
-            $activeChannels = array_keys($this->channel_connections);
+    /**
+     * Refuse a private/presence subscribe: leave the socket off the channel and
+     * out of the tracking, and answer the subscribe event with an `:error` frame.
+     */
+    protected function rejectSubscription(
+        Channel $channel,
+        string $channel_name,
+        ConnectionInterface $connection,
+        array $message,
+        \Throwable $e
+    ): void {
+        // An entry left from an earlier subscription (the socket was dropped
+        // from the channel since) would let shouldRejectMessage() re-admit it.
+        $this->untrackChannelConnection($channel_name, $connection->socketId);
 
-            // Buffer these writes - they can be batched with other subscriptions
-            $this->bufferCacheWrite('ws_channel_connections_' . $channel_name, $channelSockets);
-            $this->bufferCacheWrite('ws_active_channels', $activeChannels);
-        }
-
+        // PresenceChannel saves the connection before it announces the member,
+        // so a failure after the signature check can leave it on the channel.
         if ($channel->hasConnection($connection)) {
-            return;
+            try {
+                $channel->unsubscribe($connection);
+            } catch (\Throwable) {
+                // The subscribe is refused either way.
+            }
         }
 
-        try {
-            $channel->subscribe($connection, (object) ($message['data'] ?? []));
-        } catch (\Throwable $e) {
-            // Silently handle subscription errors (e.g. invalid signatures)
+        if (!$e instanceof ExceptionsWebSocketException) {
+            Log::channel('websocket')->error('Subscribe to ' . $channel_name . ' failed: ' . $e->getMessage(), [
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
         }
+
+        $this->rejectedSubscriptions[$connection->socketId] = true;
+
+        $connection->send(json_encode([
+            'event' => ($message['event'] ?? 'websocket.subscribe') . ':error',
+            'data' => $e instanceof ExceptionsWebSocketException
+                ? ['message' => $e->getMessage(), 'code' => $e->getCode()]
+                : ['message' => 'Subscription failed'],
+            'channel' => $channel_name,
+        ]));
     }
 
     protected function handleUnsubscription(
@@ -1440,31 +1492,60 @@ class Handler implements MessageComponentInterface
         string $channel_name,
         ConnectionInterface $connection
     ): void {
-        $socketId = $connection->socketId;
-
-        if (isset($this->channel_connections[$channel_name][$socketId])) {
-            unset($this->channel_connections[$channel_name][$socketId]);
-
-            // Pre-compute active channels once
-            $activeChannels = array_keys($this->channel_connections);
-
-            if (empty($this->channel_connections[$channel_name])) {
-                unset($this->channel_connections[$channel_name]);
-
-                // Buffer delete and update - can be batched
-                $this->bufferCacheDelete('ws_channel_connections_' . $channel_name);
-                $this->bufferCacheWrite('ws_active_channels', $activeChannels);
-            } else {
-                // Pre-compute channel sockets once
-                $channelSockets = array_keys($this->channel_connections[$channel_name]);
-
-                // Buffer these writes
-                $this->bufferCacheWrite('ws_channel_connections_' . $channel_name, $channelSockets);
-                $this->bufferCacheWrite('ws_active_channels', $activeChannels);
-            }
-        }
+        $this->untrackChannelConnection($channel_name, $connection->socketId);
 
         $channel->unsubscribe($connection);
+    }
+
+    /**
+     * Add a socket to $channel_connections and buffer the matching
+     * ws_channel_connections_* / ws_active_channels cache writes.
+     */
+    protected function trackChannelConnection(string $channel_name, string $socketId): void
+    {
+        if (isset($this->channel_connections[$channel_name][$socketId])) {
+            return;
+        }
+
+        $this->channel_connections[$channel_name][$socketId] = true;
+
+        // Only update cache if connection was actually added (avoid redundant writes)
+        // Pre-compute array_keys once for both updates
+        $channelSockets = array_keys($this->channel_connections[$channel_name]);
+        $activeChannels = array_keys($this->channel_connections);
+
+        // Buffer these writes - they can be batched with other subscriptions
+        $this->bufferCacheWrite('ws_channel_connections_' . $channel_name, $channelSockets);
+        $this->bufferCacheWrite('ws_active_channels', $activeChannels);
+    }
+
+    /**
+     * Remove a socket from $channel_connections and buffer the matching
+     * cache updates. No-op for a socket that is not tracked.
+     */
+    protected function untrackChannelConnection(string $channel_name, string $socketId): void
+    {
+        if (!isset($this->channel_connections[$channel_name][$socketId])) {
+            return;
+        }
+
+        unset($this->channel_connections[$channel_name][$socketId]);
+
+        // Pre-compute active channels once
+        $activeChannels = array_keys($this->channel_connections);
+
+        if (empty($this->channel_connections[$channel_name])) {
+            unset($this->channel_connections[$channel_name]);
+
+            // Buffer delete and update - can be batched
+            $this->bufferCacheDelete('ws_channel_connections_' . $channel_name);
+            $this->bufferCacheWrite('ws_active_channels', $activeChannels);
+            return;
+        }
+
+        // Buffer these writes
+        $this->bufferCacheWrite('ws_channel_connections_' . $channel_name, array_keys($this->channel_connections[$channel_name]));
+        $this->bufferCacheWrite('ws_active_channels', $activeChannels);
     }
 
     protected function setRequest($message, $connection)

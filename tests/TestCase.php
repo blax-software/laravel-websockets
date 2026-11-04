@@ -458,6 +458,60 @@ abstract class TestCase extends Orchestra
     }
 
     /**
+     * Assert that the subscribe to $channelName on the frame just handled was
+     * refused: an `<event>:error` reply (Invalid Signature, 4009) instead of
+     * Success, the socket is not on the channel, the handler does not track it
+     * and the ws_channel_connections_* cache does not list it.
+     */
+    protected function assertSubscriptionRefused(
+        Mocks\Connection $connection,
+        string $channelName,
+        string $event = 'websocket.subscribe'
+    ): void {
+        $connection->assertNotSentEvent('websocket_internal.subscription_succeeded');
+        $connection->assertNotSentEvent($event . ':response');
+
+        $error = collect($connection->sentData)->firstWhere('event', $event . ':error');
+        $this->assertNotNull($error, "Expected a {$event}:error reply");
+        $this->assertSame('Invalid Signature', $error['data']['message']);
+        $this->assertSame(4009, $error['data']['code']);
+
+        $channel = $this->channelManager->find('1234', $channelName);
+        $this->assertFalse((bool) $channel?->hasConnection($connection), 'Socket must not be on the channel');
+
+        $tracked = $this->handlerChannelConnections();
+        $this->assertArrayNotHasKey(
+            $connection->socketId,
+            $tracked[$channelName] ?? [],
+            'Handler must not track the socket in $channel_connections'
+        );
+
+        $this->flushHandlerCacheBuffer();
+        $this->assertNotContains(
+            $connection->socketId,
+            \BlaxSoftware\LaravelWebSockets\Services\WebsocketService::getChannelConnections($channelName),
+            'Cache must not list the socket on the channel'
+        );
+    }
+
+    /**
+     * The handler's in-memory [channel => [socket_id => true]] tracking.
+     */
+    protected function handlerChannelConnections(): array
+    {
+        return (fn () => $this->channel_connections)->call($this->wsHandler);
+    }
+
+    /**
+     * Write the handler's buffered tracking cache writes now instead of on the
+     * next loop tick.
+     */
+    protected function flushHandlerCacheBuffer(): void
+    {
+        (fn () => $this->flushCacheBuffer())->call($this->wsHandler);
+    }
+
+    /**
      * Get the subscribed client for the replication.
      *
      * @return Mocks\LazyClient

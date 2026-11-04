@@ -22,8 +22,12 @@ class PresenceChannelTest extends TestCase
         $this->wsHandler->onOpen($connection);
         $this->wsHandler->onMessage($connection, $message);
 
-        // Invalid signature should be silently rejected — no subscription_succeeded sent
-        $connection->assertNotSentEvent('websocket_internal.subscription_succeeded');
+        // One frame: refused with an error, not on the channel, not tracked.
+        $this->assertSubscriptionRefused($connection, 'presence-channel');
+        $this->assertNotContains(
+            'presence-channel',
+            \BlaxSoftware\LaravelWebSockets\Services\WebsocketService::getActiveChannels()
+        );
     }
 
     public function test_connect_to_presence_channel_with_valid_signature()
