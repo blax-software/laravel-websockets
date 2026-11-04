@@ -37,6 +37,29 @@ class WebsocketServiceTest extends TestCase
         $this->assertEmpty(WebsocketService::getAuthedUsers());
     }
 
+    public function test_reset_all_tracking_clears_the_per_channel_socket_lists()
+    {
+        cache()->forever('ws_active_channels', ['websocket', 'private-user']);
+        cache()->forever('ws_channel_connections_websocket', ['1.1', '2.2']);
+        cache()->forever('ws_channel_connections_private-user', ['1.1']);
+
+        WebsocketService::resetAllTracking();
+
+        $this->assertSame([], WebsocketService::getChannelConnections('websocket'));
+        $this->assertSame([], WebsocketService::getChannelConnections('private-user'));
+    }
+
+    public function test_reset_all_tracking_clears_the_per_socket_auth_of_authed_sockets()
+    {
+        WebsocketService::setUserAuthed('1.123456', (object) ['id' => 42]);
+        $this->assertNotNull(WebsocketService::getAuth('1.123456'));
+
+        WebsocketService::resetAllTracking();
+
+        $this->assertNull(WebsocketService::getAuth('1.123456'));
+        $this->assertEmpty(WebsocketService::getAuthedUsers());
+    }
+
     // =========================================================================
     // User auth tracking
     // =========================================================================

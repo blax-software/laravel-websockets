@@ -161,6 +161,20 @@ class WebsocketService
 
     public static function resetAllTracking()
     {
+        // The socket lists live under one key per channel. Drop the ones the
+        // index names, or a restart leaves dead sockets listed until the
+        // channel is tracked again.
+        foreach ((array) (cache()->get('ws_active_channels') ?? []) as $channelName) {
+            if (is_string($channelName) && $channelName !== '') {
+                cache()->forget('ws_channel_connections_' . $channelName);
+            }
+        }
+
+        // Same for the per-socket auth entries of the sockets listed as authed.
+        foreach (array_keys((array) (cache()->get('ws_socket_authed_users') ?? [])) as $socketId) {
+            cache()->forget('ws_socket_auth_' . str()->slug((string) $socketId));
+        }
+
         cache()->forget('ws_active_channels');
         cache()->forget('ws_socket_auth');
         cache()->forget('ws_socket_auth_users');
