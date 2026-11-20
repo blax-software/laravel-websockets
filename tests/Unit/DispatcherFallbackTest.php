@@ -11,6 +11,7 @@ use BlaxSoftware\LaravelWebSockets\Test\Unit\Support\RecordingConnection;
 use BlaxSoftware\LaravelWebSockets\Websocket\Controller;
 use BlaxSoftware\LaravelWebSockets\Websocket\ControllerResolver;
 use BlaxSoftware\LaravelWebSockets\Websocket\EventRegistry;
+use Illuminate\Support\Facades\Log;
 use React\EventLoop\Factory as LoopFactory;
 
 /**
@@ -87,6 +88,18 @@ class DispatcherFallbackTest extends TestCase
             'sent' => $connection->lastPayload(),
             'connection' => $connection,
         ];
+    }
+
+    /** @test */
+    public function it_keeps_the_auth_token_out_of_the_failure_log()
+    {
+        Log::spy();
+
+        $this->dispatch($this->message('dispatchable.explodes', ['authtoken' => '12|secret-bearer', 'keep' => 'me']));
+
+        Log::shouldHaveReceived('error')->withArgs(
+            fn ($message, $context) => $message === 'boom' && $context['data'] === ['keep' => 'me']
+        )->once();
     }
 
     // ─────────────────────────────────────────────────────────────────

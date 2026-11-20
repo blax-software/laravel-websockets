@@ -206,9 +206,15 @@ class Controller
 
             return $payload;
         } catch (\Throwable $e) {
+            $data = @$message['data'];
+            // The client's bearer token rides in every message; logs and error trackers
+            // must never hold it.
+            if (is_array($data)) {
+                unset($data['authtoken']);
+            }
             $reload = [
                 'event' => @$message['event'],
-                'data' => @$message['data'],
+                'data' => $data,
                 'channel' => @$message['channel'],
                 'line' => $e->getFile() . ':' . $e->getLine(),
                 'stack' => $e->getTraceAsString(),

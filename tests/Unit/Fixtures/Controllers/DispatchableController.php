@@ -56,6 +56,13 @@ class DispatchableController
         return ['kind' => 'with-default', 'mode' => $mode];
     }
 
+    /** Throws, so the dispatcher logs the failed message. */
+    #[Websocket(suffix: 'explodes')]
+    public function explodes(): array
+    {
+        throw new \RuntimeException('boom');
+    }
+
     /** Auth-required method. */
     #[Websocket(suffix: 'protected', needAuth: true)]
     public function protectedAction(): array
