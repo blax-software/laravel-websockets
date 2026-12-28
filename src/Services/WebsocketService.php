@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace BlaxSoftware\LaravelWebSockets\Services;
 
 use BlaxSoftware\LaravelWebSockets\Broadcast\BroadcastClient;
+use Closure;
+use Illuminate\Contracts\Cache\LockProvider;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 
 class WebsocketService
 {
@@ -231,23 +234,52 @@ class WebsocketService
 
     public static function setUserAuthed($socketId, $user)
     {
-        $authed_users = static::getAuthedUsers();
-        $authed_users[$socketId] = $user->id;
-
-        cache()->forever('ws_socket_authed_users', $authed_users);
         cache()->forever('ws_socket_auth_' . str()->slug($socketId), $user);
 
-        return static::getAuthedUsers();
+        return static::changeAuthedUsers(function (array $users) use ($socketId, $user) {
+            $users[$socketId] = $user->id;
+
+            return $users;
+        });
     }
 
     public static function clearUserAuthed($socketId)
     {
-        $authed_users = static::getAuthedUsers();
-        unset($authed_users[$socketId]);
-
-        cache()->forever('ws_socket_authed_users', $authed_users);
         cache()->forget('ws_socket_auth_' . str()->slug($socketId));
 
-        return static::getAuthedUsers();
+        return static::changeAuthedUsers(function (array $users) use ($socketId) {
+            unset($users[$socketId]);
+
+            return $users;
+        });
+    }
+
+    /**
+     * Reads, changes and writes the list of signed-in sockets in one go. Each message runs in a
+     * process of its own: without the lock, two sockets that sign in at the same moment (every
+     * client after a restart) overwrite each other, and one of them gets no whisper any more.
+     * Whoever can't get the lock within a second writes anyway.
+     *
+     * @param  Closure(array<string, mixed>): array<string, mixed>  $change  socket id => user id
+     * @return array<string, mixed> the list as written
+     */
+    public static function changeAuthedUsers(Closure $change): array
+    {
+        $write = function () use ($change): array {
+            $users = $change(static::getAuthedUsers());
+            cache()->forever('ws_socket_authed_users', $users);
+
+            return $users;
+        };
+
+        if (! cache()->getStore() instanceof LockProvider) {
+            return $write();
+        }
+
+        try {
+            return cache()->lock('ws_socket_authed_users_lock', 2)->betweenBlockedAttemptsSleepFor(5)->block(1, $write);
+        } catch (LockTimeoutException) {
+            return $write();
+        }
     }
 }

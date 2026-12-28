@@ -131,6 +131,41 @@ class WebsocketServiceTest extends TestCase
         $this->assertEquals(2, $authed['1.200']);
     }
 
+    /** Every message runs in a process of its own, and after a restart all clients sign in at once. */
+    public function test_sockets_that_sign_in_at_the_same_moment_all_stay_listed()
+    {
+        if (! function_exists('pcntl_fork') || ! function_exists('posix_kill')) {
+            $this->markTestSkipped('pcntl and posix are needed');
+        }
+
+        $path = sys_get_temp_dir() . '/ws-authed-' . getmypid();
+        config(['cache.default' => 'file', 'cache.stores.file' => ['driver' => 'file', 'path' => $path]]);
+
+        try {
+            $start = microtime(true) + 0.2;
+            $children = [];
+            for ($n = 1; $n <= 8; $n++) {
+                $pid = pcntl_fork();
+                if ($pid === 0) {
+                    time_sleep_until($start);
+                    for ($i = 0; $i < 10; $i++) {
+                        WebsocketService::setUserAuthed("$n.$i", (object) ['id' => $n]);
+                    }
+                    // Ends the child without PHPUnit's shutdown.
+                    posix_kill(getmypid(), SIGKILL);
+                }
+                $children[] = $pid;
+            }
+            foreach ($children as $pid) {
+                pcntl_waitpid($pid, $status);
+            }
+
+            $this->assertCount(80, WebsocketService::getAuthedUsers());
+        } finally {
+            (new \Illuminate\Filesystem\Filesystem)->deleteDirectory($path);
+        }
+    }
+
     // =========================================================================
     // isUserConnected / getUserSocketIds
     // =========================================================================

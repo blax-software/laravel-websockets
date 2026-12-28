@@ -20,6 +20,7 @@ use BlaxSoftware\LaravelWebSockets\Server\Exceptions\OriginNotAllowed;
 use BlaxSoftware\LaravelWebSockets\Server\Exceptions\UnknownAppKey;
 use BlaxSoftware\LaravelWebSockets\Server\Exceptions\WebSocketException as ExceptionsWebSocketException;
 use BlaxSoftware\LaravelWebSockets\Server\QueryParameters;
+use BlaxSoftware\LaravelWebSockets\Services\WebsocketService;
 use Exception;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -1306,11 +1307,6 @@ class Handler implements MessageComponentInterface
         $activeChannels = array_keys($this->channel_connections);
         $cacheUpdates['ws_active_channels'] = $activeChannels;
 
-        // Batch read authed_users - we'll update it in the same batch
-        $authed_users = cache()->get('ws_socket_authed_users') ?? [];
-        unset($authed_users[$socketId]);
-        $cacheUpdates['ws_socket_authed_users'] = $authed_users;
-
         // Single batched write and delete operation - MASSIVE latency improvement
         if (!empty($cacheUpdates)) {
             cache()->setMultiple($cacheUpdates);
@@ -1319,8 +1315,12 @@ class Handler implements MessageComponentInterface
             cache()->deleteMultiple($cacheDeletes);
         }
 
-        // Note: Removed redundant WebsocketService::clearUserAuthed() call
-        // as we already handle all cache operations above in a single batch
+        // On its own, under its lock: message processes change this list, too.
+        WebsocketService::changeAuthedUsers(function (array $users) use ($socketId) {
+            unset($users[$socketId]);
+
+            return $users;
+        });
     }
 
     protected function finalizeConnectionClose(ConnectionInterface $connection): void
@@ -1766,22 +1766,7 @@ class Handler implements MessageComponentInterface
 
         $socketId = $connection->socketId;
 
-        // Batch all auth cache operations into a single read + single write
-        $authed_users = cache()->get('ws_socket_authed_users') ?? [];
-        $authed_users[$socketId] = $user->id;
-
-        // Single batched cache write - reduces 3 operations to 1.
-        // Slug the socketId so this key matches WebsocketService::getAuth()
-        // and setUserAuthed() — raw socketIds like "123.456" don't survive
-        // a round-trip with slugged ("123-456") readers, and previously this
-        // write was effectively unreachable from the rest of the codebase.
-        cache()->setMultiple([
-            'ws_socket_auth_' . str()->slug($socketId) => $user,
-            'ws_socket_authed_users' => $authed_users
-        ]);
-
-        // Note: Removed redundant WebsocketService::setUserAuthed() call
-        // as we already handle all cache operations above in a single batch
+        WebsocketService::setUserAuthed($socketId, $user);
     }
 
     protected function scheduleLogout(): void
