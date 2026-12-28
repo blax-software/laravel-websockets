@@ -139,7 +139,7 @@ When a client calls an event, the server replies on **suffixed** event names. Th
 | `$this->progress($payload)`      | `<event>:progress`       | Stream 0..N times *before* the final response.    |
 | `$this->error($msg)`             | `<event>:error`          | String → `['message' => $msg]`. Returns `true`.   |
 | `return true;` / `return false;` | *(nothing)*              | Sends no frame — use after you already replied.   |
-| *(uncaught `throw`)*             | `<event>:error`          | Auto-converted; reported to Sentry (not for `ValidationException`). |
+| *(uncaught `throw`)*             | `<event>:error`          | Auto-converted; reported to Sentry (not for `ValidationException`). The client reads the exception's message, or `websockets.crash_message` when that is set. |
 
 Signatures (verbatim, `src/Websocket/Controller.php:344-434`):
 

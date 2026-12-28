@@ -102,6 +102,22 @@ class DispatcherFallbackTest extends TestCase
         )->once();
     }
 
+    /** @test */
+    public function it_tells_the_client_the_exception_unless_a_crash_message_is_set()
+    {
+        $this->assertSame('boom', $this->dispatch($this->message('dispatchable.explodes'))['sent']['data']['message']);
+
+        config(['websockets.crash_message' => 'Server error']);
+        Log::spy();
+
+        $this->assertSame('Server error', $this->dispatch($this->message('dispatchable.explodes'))['sent']['data']['message']);
+        Log::shouldHaveReceived('error')->withArgs(fn ($message) => $message === 'boom')->once();
+        $this->assertSame(
+            'The name field is required.',
+            Controller::clientMessage(\Illuminate\Validation\ValidationException::withMessages(['name' => 'The name field is required.']))
+        );
+    }
+
     // ─────────────────────────────────────────────────────────────────
     // Fallback path
     // ─────────────────────────────────────────────────────────────────

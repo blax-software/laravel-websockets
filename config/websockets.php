@@ -101,6 +101,22 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | What a client reads when a handler throws
+    |--------------------------------------------------------------------------
+    |
+    | An uncaught exception answers "<event>:error" with its message. That can
+    | carry more than a client should see: a failed query holds the SQL with
+    | its values, the host and the table. Set a text here and the client gets
+    | that instead; the log and the error tracker keep the real message.
+    | ValidationException messages are written for the client and stay.
+    |
+    | null sends the exception's own message.
+    |
+    */
+    'crash_message' => env('WEBSOCKET_CRASH_MESSAGE'),
+
+    /*
+    |--------------------------------------------------------------------------
     | Shutdown: running fork children
     |--------------------------------------------------------------------------
     |

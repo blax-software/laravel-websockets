@@ -232,8 +232,16 @@ class Controller
                 }
             }
 
-            return self::send_error($connection, $message, $e->getMessage(), true);
+            return self::send_error($connection, $message, self::clientMessage($e), true);
         }
+    }
+
+    /** What the client reads of an uncaught exception (config websockets.crash_message). */
+    public static function clientMessage(\Throwable $e): string
+    {
+        return $e instanceof \Illuminate\Validation\ValidationException
+            ? $e->getMessage()
+            : (config('websockets.crash_message') ?? $e->getMessage());
     }
 
     /**

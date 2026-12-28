@@ -920,7 +920,7 @@ class Handler implements MessageComponentInterface
                 // Send error via socket pair
                 $ipc->sendToParent(json_encode([
                     'event' => $message['event'] . ':error',
-                    'data' => ['message' => $e->getMessage()],
+                    'data' => ['message' => Controller::clientMessage($e)],
                 ]));
 
                 // Log DB connection failures specifically for monitoring
