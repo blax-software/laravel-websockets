@@ -27,7 +27,7 @@ class ConnectionTest extends TestCase
         $messages = [];
         $closed = new \React\Promise\Deferred();
 
-        \Ratchet\Client\connect('ws://localhost:4000/app/NonWorkingKey', [], [], $this->loop)
+        $this->connectClient($this->serverUrl('/app/NonWorkingKey'))
             ->then(function ($conn) use (&$messages, $closed) {
                 $conn->on('message', function ($msg) use (&$messages) {
                     $messages[] = (string) $msg;

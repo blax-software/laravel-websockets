@@ -602,40 +602,12 @@ class Handler implements MessageComponentInterface
             Log::channel('websocket')->debug('Hot reload config refresh failed: ' . $e->getMessage());
         }
 
-        // 5. Clear view cache (if views are being used in responses)
-        try {
-            if ($container->bound('view')) {
-                $container->forgetInstance('view');
+        // 5.-8. Clear views, routes (if dynamically resolved), translations and
+        //       the validation factory (for custom rules)
+        foreach (['view', 'router', 'translator', 'validator'] as $abstract) {
+            if ($container->bound($abstract)) {
+                $container->forgetInstance($abstract);
             }
-        } catch (\Throwable $e) {
-            // View refresh failed, continue anyway
-        }
-
-        // 6. Clear route cache (if routes are dynamically resolved)
-        try {
-            if ($container->bound('router')) {
-                $container->forgetInstance('router');
-            }
-        } catch (\Throwable $e) {
-            // Router refresh failed, continue anyway
-        }
-
-        // 7. Clear translation cache
-        try {
-            if ($container->bound('translator')) {
-                $container->forgetInstance('translator');
-            }
-        } catch (\Throwable $e) {
-            // Translator refresh failed, continue anyway
-        }
-
-        // 8. Clear validation factory (for custom rules)
-        try {
-            if ($container->bound('validator')) {
-                $container->forgetInstance('validator');
-            }
-        } catch (\Throwable $e) {
-            // Validator refresh failed, continue anyway
         }
 
         // 9. The event dispatcher is deliberately KEPT: listeners are registered
@@ -702,7 +674,7 @@ class Handler implements MessageComponentInterface
      * Arm a shutdown-time reply in this message child for a fatal error (#1462).
      *
      * Fatal errors (out of memory, E_ERROR, ...) skip the catch block in
-     * forkWithSocketPair(), so the child used to exit without any frame and the
+     * runMessageChild(), so the child used to exit without any frame and the
      * client waited forever. The frame is encoded now, while memory is still
      * available; at shutdown the guard only writes it. Same shape as the
      * controller's catch-all error frame (Controller::send_error()).
@@ -711,9 +683,7 @@ class Handler implements MessageComponentInterface
     {
         $frame = static::fatalErrorFrame($message, $channel->getName());
 
-        return ChildFatalErrorGuard::register(static function () use ($ipc, $frame): void {
-            $ipc->sendToParent($frame);
-        });
+        return ChildFatalErrorGuard::register(static fn () => $ipc->sendToParent($frame));
     }
 
     /**
@@ -811,12 +781,14 @@ class Handler implements MessageComponentInterface
             return;
         }
 
-        $this->activeChildCount++;
-
-        // Create socket pair BEFORE fork
+        // Create socket pair BEFORE fork. It throws when the process is out of
+        // file descriptors, so take the child slot only afterwards: a slot
+        // taken for a child that never started is never given back.
         $ipc = SocketPairIpc::create($this->channelManager->loop);
 
-        $pid = pcntl_fork();
+        $this->activeChildCount++;
+
+        $pid = $this->fork();
 
         if ($pid === -1) {
             $this->activeChildCount--;
@@ -827,151 +799,10 @@ class Handler implements MessageComponentInterface
 
         if ($pid === 0) {
             // === CHILD PROCESS ===
-            $ipc->setupChild();
+            $this->runMessageChild($ipc, $connection, $channel, $message);
+            $this->exitChild();
 
-            // Close this child's copy of the server's listening socket (a child
-            // that outlived the server kept the port bound, #2465), forget the
-            // parent's child bookkeeping and restore default signal handling,
-            // so the parent's shutdown can SIGTERM this child.
-            ChildProcesses::prepareChild($this->channelManager->loop);
-
-            // A fatal error skips every catch block below; answer the client
-            // from a shutdown function instead (#1462).
-            $fatalGuard = $this->guardChildAgainstFatalErrors($ipc, $channel, $message);
-
-            // Hot reload: clear all caches for fresh code loading (only in dev mode)
-            $this->hotReloadChild();
-
-            try {
-                // Lazy DB reconnect: disconnect now, reconnect only when first query runs
-                // This saves ~5-15ms for methods that don't use the database
-                DB::disconnect();
-
-                // Drop every Redis/cache/session connection the child inherited from
-                // the parent — a shared predis socket desyncs both sides. Full
-                // rationale lives on the extracted, regression-tested method (#1445).
-                $this->resetInheritedConnectionsInChild();
-
-                // Configure DB reconnect-on-lost-connection for this child.
-                // If MySQL returns "Too many connections" or "server has gone away",
-                // Laravel will retry the query once after reconnecting.
-                try {
-                    $dbConfig = config('database.connections.' . config('database.default'), []);
-                    if (empty($dbConfig['retry_on_connection_loss'] ?? null)) {
-                        config(['database.connections.' . config('database.default') . '.retry_on_connection_loss' => true]);
-                    }
-                } catch (\Throwable $e) {
-                    // Non-critical, continue without retry config
-                }
-
-                $this->setRequest($message, $connection);
-
-                // Set up per-connection session (backed by Redis)
-                $session = new ConnectionSession($connection->socketId);
-                app()->instance('ws.session', $session);
-
-                // Create mock that sends via socket pair
-                $mock = new MockConnectionSocketPair($connection, $ipc);
-
-                // Re-establish this fork's Laravel auth guard from the
-                // connection's user. authenticateConnection() logs the guard in,
-                // but it runs in the PARENT before forking — deferred messages
-                // fork later via processDeferredMessages() WITHOUT re-authenticating,
-                // and the parent's guard may since have been cleared (scheduleLogout)
-                // or reassigned to another connection. The mock still proxies the
-                // correct $connection->user (so the need_auth gate passes), yet
-                // auth()->user() / User::auth() would be null in this child —
-                // crashing any handler that reads the guard instead of ->user.
-                // Sync the guard to the connection here so every handler, deferred
-                // or not, sees a consistent authenticated user. setUser() (not
-                // login()) avoids re-firing the Login event on every message.
-                try {
-                    if ($mock->user) {
-                        Auth::setUser($mock->user);
-                    } elseif (Auth::hasUser()) {
-                        Auth::logout();
-                    }
-                } catch (\Throwable $authSyncError) {
-                    // Best-effort: the need_auth gate in controll_message() is
-                    // still the hard authorization check.
-                }
-
-                $this->executeControllerWithDbResilience(
-                    $mock,
-                    $channel,
-                    $message,
-                    $this->channelManager
-                );
-
-                // The controller has answered (or chose not to). A fatal error
-                // in the deferred callbacks or the session save below must not
-                // send a second, contradicting frame.
-                $fatalGuard->disarm();
-
-                \Illuminate\Container\Container::getInstance()
-                    ->make(\Illuminate\Support\Defer\DeferredCallbackCollection::class)
-                    ->invokeWhen(fn($callback) => true);
-
-                // Persist session changes to Redis before exit
-                $session->save();
-            } catch (\Throwable $e) {
-                // This catch sends its own error frame.
-                $fatalGuard->disarm();
-
-                // Send error via socket pair
-                $ipc->sendToParent(json_encode([
-                    'event' => $message['event'] . ':error',
-                    'data' => ['message' => Controller::clientMessage($e)],
-                ]));
-
-                // Log DB connection failures specifically for monitoring
-                if ($e instanceof Exception && $this->isDbConnectionError($e)) {
-                    Log::channel('websocket')->error('DB connection failure in child process', [
-                        'error' => $e->getMessage(),
-                        'event' => $message['event'] ?? 'unknown',
-                    ]);
-                }
-
-                try {
-                    // Honour the application's report policy (dontReport + the
-                    // framework's internal don't-report list) so expected
-                    // exceptions thrown by controllers — ValidationException,
-                    // AuthenticationException, etc. — don't flood Sentry from the
-                    // WS bridge the way the HTTP layer already suppresses them.
-                    $handler = app(\Illuminate\Contracts\Debug\ExceptionHandler::class);
-                    $shouldReport = ! method_exists($handler, 'shouldReport') || $handler->shouldReport($e);
-
-                    if ($shouldReport && app()->bound('sentry')) {
-                        app('sentry')->captureException($e);
-                    }
-                } catch (\Throwable $sentryError) {
-                    // Sentry capture failed (possibly also a DB issue), ignore
-                }
-            }
-
-            // Flush Sentry before the child exits so captured events are actually sent.
-            // Without this, events from report()/captureException() may be lost because
-            // the child calls exit(0) before the async transport can dispatch them.
-            try {
-                if (app()->bound('sentry')) {
-                    app('sentry')->flush();
-                }
-            } catch (\Throwable $e) {
-                // Sentry flush failed, continue with cleanup
-            }
-
-            // Explicitly close the MySQL connection before exit.
-            // Relying on exit(0) to close the FD is not instant — MySQL may keep
-            // the connection slot occupied until TCP cleanup completes.
-            // Under burst load this causes "Too many connections" errors.
-            try {
-                DB::disconnect();
-            } catch (\Throwable $e) {
-                // Disconnect failed, OS will clean up on exit
-            }
-
-            $ipc->closeChild();
-            exit(0);
+            return;
         }
 
         // === PARENT PROCESS ===
@@ -1063,6 +894,181 @@ class Handler implements MessageComponentInterface
     }
 
     /**
+     * Fork this process. The warning is suppressed: a failed fork is the -1 the
+     * caller handles, not an ErrorException out of the event loop.
+     */
+    protected function fork(): int
+    {
+        return @pcntl_fork();
+    }
+
+    /**
+     * End the forked message child.
+     */
+    protected function exitChild(): void
+    {
+        // Ends the process, and its coverage data with it.
+        exit(0); // @codeCoverageIgnore
+    }
+
+    /**
+     * Everything a forked message child does before it exits: let go of what it
+     * inherited, run the controller and answer over $ipc.
+     */
+    protected function runMessageChild(
+        SocketPairIpc $ipc,
+        ConnectionInterface $connection,
+        Channel $channel,
+        array $message
+    ): void {
+        $ipc->setupChild();
+
+        // Close this child's copy of the server's listening socket (a child
+        // that outlived the server kept the port bound, #2465), forget the
+        // parent's child bookkeeping and restore default signal handling,
+        // so the parent's shutdown can SIGTERM this child.
+        ChildProcesses::prepareChild($this->channelManager->loop);
+
+        // A fatal error skips every catch block below; answer the client
+        // from a shutdown function instead (#1462).
+        $fatalGuard = $this->guardChildAgainstFatalErrors($ipc, $channel, $message);
+
+        // Hot reload: clear all caches for fresh code loading (only in dev mode)
+        $this->hotReloadChild();
+
+        try {
+            // Lazy DB reconnect: disconnect now, reconnect only when first query runs
+            // This saves ~5-15ms for methods that don't use the database
+            DB::disconnect();
+
+            // Drop every Redis/cache/session connection the child inherited from
+            // the parent — a shared predis socket desyncs both sides. Full
+            // rationale lives on the extracted, regression-tested method (#1445).
+            $this->resetInheritedConnectionsInChild();
+
+            // Configure DB reconnect-on-lost-connection for this child.
+            // If MySQL returns "Too many connections" or "server has gone away",
+            // Laravel will retry the query once after reconnecting.
+            $retryKey = 'database.connections.' . config('database.default') . '.retry_on_connection_loss';
+            if (! config($retryKey)) {
+                config([$retryKey => true]);
+            }
+
+            $this->setRequest($message, $connection);
+
+            // Set up per-connection session (backed by Redis)
+            $session = new ConnectionSession($connection->socketId);
+            app()->instance('ws.session', $session);
+
+            // Create mock that sends via socket pair
+            $mock = new MockConnectionSocketPair($connection, $ipc);
+
+            // Re-establish this fork's Laravel auth guard from the
+            // connection's user. authenticateConnection() logs the guard in,
+            // but it runs in the PARENT before forking — deferred messages
+            // fork later via processDeferredMessages() WITHOUT re-authenticating,
+            // and the parent's guard may since have been cleared (scheduleLogout)
+            // or reassigned to another connection. The mock still proxies the
+            // correct $connection->user (so the need_auth gate passes), yet
+            // auth()->user() / User::auth() would be null in this child —
+            // crashing any handler that reads the guard instead of ->user.
+            // Sync the guard to the connection here so every handler, deferred
+            // or not, sees a consistent authenticated user. setUser() (not
+            // login()) avoids re-firing the Login event on every message.
+            try {
+                if ($mock->user) {
+                    Auth::setUser($mock->user);
+                } elseif (Auth::hasUser()) {
+                    Auth::logout();
+                }
+            } catch (\Throwable $authSyncError) {
+                // Best-effort: the need_auth gate in controll_message() is
+                // still the hard authorization check.
+            }
+
+            $this->executeControllerWithDbResilience(
+                $mock,
+                $channel,
+                $message,
+                $this->channelManager
+            );
+
+            // The controller has answered (or chose not to). A fatal error
+            // in the deferred callbacks or the session save below must not
+            // send a second, contradicting frame.
+            $fatalGuard->disarm();
+
+            // Laravel has defer() since version 11. Without this check an older
+            // one answered every message with a second, `:error` frame and never
+            // saved the session.
+            if (class_exists(\Illuminate\Support\Defer\DeferredCallbackCollection::class)) {
+                \Illuminate\Container\Container::getInstance()
+                    ->make(\Illuminate\Support\Defer\DeferredCallbackCollection::class)
+                    ->invokeWhen(fn($callback) => true);
+            }
+
+            // Persist session changes to Redis before exit
+            $session->save();
+        } catch (\Throwable $e) {
+            // This catch sends its own error frame.
+            $fatalGuard->disarm();
+
+            // Send error via socket pair
+            $ipc->sendToParent(json_encode([
+                'event' => $message['event'] . ':error',
+                'data' => ['message' => Controller::clientMessage($e)],
+            ]));
+
+            // Log DB connection failures specifically for monitoring
+            if ($e instanceof Exception && $this->isDbConnectionError($e)) {
+                Log::channel('websocket')->error('DB connection failure in child process', [
+                    'error' => $e->getMessage(),
+                    'event' => $message['event'] ?? 'unknown',
+                ]);
+            }
+
+            try {
+                // Honour the application's report policy (dontReport + the
+                // framework's internal don't-report list) so expected
+                // exceptions thrown by controllers — ValidationException,
+                // AuthenticationException, etc. — don't flood Sentry from the
+                // WS bridge the way the HTTP layer already suppresses them.
+                $handler = app(\Illuminate\Contracts\Debug\ExceptionHandler::class);
+                $shouldReport = ! method_exists($handler, 'shouldReport') || $handler->shouldReport($e);
+
+                if ($shouldReport && app()->bound('sentry')) {
+                    app('sentry')->captureException($e);
+                }
+            } catch (\Throwable $sentryError) {
+                // Sentry capture failed (possibly also a DB issue), ignore
+            }
+        }
+
+        // Flush Sentry before the child exits so captured events are actually sent.
+        // Without this, events from report()/captureException() may be lost because
+        // the child calls exit(0) before the async transport can dispatch them.
+        try {
+            if (app()->bound('sentry')) {
+                app('sentry')->flush();
+            }
+        } catch (\Throwable $e) {
+            // Sentry flush failed, continue with cleanup
+        }
+
+        // Explicitly close the MySQL connection before exit.
+        // Relying on exit(0) to close the FD is not instant — MySQL may keep
+        // the connection slot occupied until TCP cleanup completes.
+        // Under burst load this causes "Too many connections" errors.
+        try {
+            DB::disconnect();
+        } catch (\Throwable $e) {
+            // Disconnect failed, OS will clean up on exit
+        }
+
+        $ipc->closeChild();
+    }
+
+    /**
      * Process queued messages that were deferred due to concurrency limits.
      * Called when a child process exits, freeing a slot.
      */
@@ -1129,7 +1135,7 @@ class Handler implements MessageComponentInterface
                         'error' => $e->getMessage(),
                         'event' => $message['event'] ?? 'unknown',
                     ]);
-                    usleep($backoffMs * 1000);
+                    $this->pauseBeforeRetry($backoffMs);
                 }
             }
         }
@@ -1140,6 +1146,11 @@ class Handler implements MessageComponentInterface
             'event' => $message['event'] ?? 'unknown',
         ]);
         throw $lastException;
+    }
+
+    protected function pauseBeforeRetry(int $milliseconds): void
+    {
+        usleep($milliseconds * 1000);
     }
 
     /**
@@ -1866,12 +1877,12 @@ class Handler implements MessageComponentInterface
         ]);
 
         foreach ($channel->getConnections() as $channel_conection) {
-            if ($channel_conection->socketId !== $connection->socketId) {
+            if ($channel_conection->socketId !== $connection?->socketId) {
                 $channel_conection->send($encoded);
             }
         }
 
-        if ($including_self) {
+        if ($including_self && $connection) {
             $connection->send($encoded);
         }
     }

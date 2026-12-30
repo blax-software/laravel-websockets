@@ -109,6 +109,14 @@ class StartServer extends Command
     protected bool $softShutdownFinished = false;
 
     /**
+     * Waits the given number of seconds. A property, so that a test can stand
+     * in for the clock.
+     *
+     * @var callable
+     */
+    protected $sleep = 'sleep';
+
+    /**
      * Initialize the command.
      *
      * @return void
@@ -126,6 +134,12 @@ class StartServer extends Command
     public function handle(): int
     {
         try {
+            // Before anything is hung on the loop: the timers, signal handlers
+            // and the broadcast socket belong on the loop the server runs.
+            if ($loop = $this->option('loop')) {
+                $this->loop = $loop;
+            }
+
             \Log::channel('websocket')->debug('websockets:serve command started', [
                 'pid' => getmypid(),
                 'host' => $this->option('host'),
@@ -330,17 +344,24 @@ class StartServer extends Command
     {
         $restartData = $this->getLastRestartData();
         $this->lastRestart = $restartData['time'] ?? null;
+        $startedAt = now()->getTimestamp();
 
         \Log::channel('websocket')->debug('Restart timer configured', [
             'initial_restart_time' => $this->lastRestart,
         ]);
 
-        $this->loop->addPeriodicTimer(10, function () {
+        $this->loop->addPeriodicTimer(10, function () use ($startedAt) {
             $restartData = $this->getLastRestartData();
             $currentRestart = $restartData['time'] ?? null;
 
-            // Only trigger restart if lastRestart was set and a new restart signal was received
-            if ($this->lastRestart !== null && $currentRestart !== null && $currentRestart !== $this->lastRestart) {
+            // Without a signal to compare with (none sent yet, or the cache was
+            // unreadable at boot), only one sent after the start counts: an old
+            // one that becomes readable later must not restart the server.
+            $isNew = $this->lastRestart !== null
+                ? $currentRestart !== $this->lastRestart
+                : $currentRestart > $startedAt;
+
+            if ($currentRestart !== null && $isNew) {
                 $this->restartSoftShutdown = $restartData['soft'] ?? false;
 
                 \Log::channel('websocket')->info('Restart detected, triggering shutdown...', [
@@ -462,6 +483,9 @@ class StartServer extends Command
             $cleared[] = 'controllers';
         }
 
+        // 3. Same for the #[Websocket] methods of the HTTP controllers
+        \BlaxSoftware\LaravelWebSockets\Websocket\EventRegistry::clear();
+
         \Log::channel('websocket')->info('Steer cache:clear executed', ['cleared' => $cleared]);
         $this->line('Cache cleared: ' . implode(', ', $cleared));
     }
@@ -478,10 +502,13 @@ class StartServer extends Command
         // to receive new connections, close the current connections,
         // then stopping the loop.
 
+        // Only without ext-pcntl.
+        // @codeCoverageIgnoreStart
         if (! extension_loaded('pcntl')) {
             \Log::channel('websocket')->error('pcntl extension not loaded');
             throw new \RuntimeException('The pcntl extension is required to handle concurrency.');
         }
+        // @codeCoverageIgnoreEnd
 
         \Log::channel('websocket')->debug('pcntl extension loaded, registering signal handlers...');
 
@@ -517,10 +544,6 @@ class StartServer extends Command
      */
     protected function reapChildren(): int
     {
-        if (! function_exists('pcntl_waitpid')) {
-            return 0;
-        }
-
         // Also drops each reaped child from the list terminateChildren() stops.
         return ChildProcesses::reapExited();
     }
@@ -577,10 +600,13 @@ class StartServer extends Command
      */
     protected function configureZombieReaper(): void
     {
+        // Only without ext-pcntl.
+        // @codeCoverageIgnoreStart
         if (! function_exists('pcntl_waitpid')) {
             \Log::channel('websocket')->warning('pcntl_waitpid unavailable — fork children cannot be reaped; zombies may accumulate.');
             return;
         }
+        // @codeCoverageIgnoreEnd
 
         // Prompt reaping: SIGCHLD fires as soon as a forked child exits.
         $this->loop->addSignal(SIGCHLD, function () {
@@ -917,20 +943,15 @@ class StartServer extends Command
             'port' => $this->option('port'),
         ]);
 
-        if ($loop = $this->option('loop')) {
-            \Log::channel('websocket')->debug('Using injected loop');
-            $this->loop = $loop;
-        }
-
         $maxAttempts = 30;
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
             try {
                 \Log::channel('websocket')->debug('Configuring server with loop and routes...');
-                $this->server = (new ServerFactory(
-                    $this->option('host'),
-                    $this->option('port')
-                ))
+                $this->server = $this->laravel->make(ServerFactory::class, [
+                    'host' => $this->option('host'),
+                    'port' => $this->option('port'),
+                ])
                     ->setLoop($this->loop)
                     ->withRoutes(WebSocketRouter::getRoutes())
                     ->setConsoleOutput($this->output)
@@ -958,7 +979,7 @@ class StartServer extends Command
                 ]);
                 $this->components->warn("Port {$this->option('port')} busy, retrying bind ({$attempt}/{$maxAttempts})...");
 
-                sleep(1);
+                ($this->sleep)(1);
             }
         }
 

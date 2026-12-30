@@ -126,7 +126,7 @@ class WebsocketService
         $channel = 'websocket'
     ) {
         try {
-            $client = new \WebSocket\Client('ws://0.0.0.0:6001/app/' . config('websockets.apps.0.id'), [
+            $client = static::webSocketClient('ws://0.0.0.0:6001/app/' . config('websockets.apps.0.id'), [
                 'timeout' => 5,
                 'headers' => [],
             ]);
@@ -156,10 +156,20 @@ class WebsocketService
             $client->close();
 
             return json_decode($response);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             \Log::warning('[WebsocketService] sendViaWebSocket failed: ' . $e->getMessage());
             return (object)['success' => false, 'error' => $e->getMessage()];
         }
+    }
+
+    /**
+     * The client of the suggested package textalk/websocket.
+     *
+     * @return \WebSocket\Client
+     */
+    protected static function webSocketClient(string $url, array $options)
+    {
+        return new \WebSocket\Client($url, $options);
     }
 
     public static function resetAllTracking()

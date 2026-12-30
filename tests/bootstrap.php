@@ -1,7 +1,9 @@
 <?php
 
-// Polyfill for GuzzleHttp\Psr7\uri_for() which was removed in guzzlehttp/psr7 2.x
-// Required by ratchet/pawl 0.3.x - must be defined before autoload
+// Polyfills for the GuzzleHttp\Psr7 functions that guzzlehttp/psr7 2.x removed.
+// ratchet/pawl 0.3.x, the WebSocket client of the tests, calls all three; a
+// missing one throws inside a promise and the client never connects.
+// Must be defined before autoload.
 namespace GuzzleHttp\Psr7 {
     if (!function_exists('GuzzleHttp\Psr7\uri_for')) {
         /**
@@ -21,6 +23,20 @@ namespace GuzzleHttp\Psr7 {
             }
 
             throw new \InvalidArgumentException('URI must be a string or UriInterface');
+        }
+    }
+
+    if (!function_exists('GuzzleHttp\Psr7\str')) {
+        function str(\Psr\Http\Message\MessageInterface $message): string
+        {
+            return Message::toString($message);
+        }
+    }
+
+    if (!function_exists('GuzzleHttp\Psr7\parse_response')) {
+        function parse_response(string $message): \Psr\Http\Message\ResponseInterface
+        {
+            return Message::parseResponse($message);
         }
     }
 }

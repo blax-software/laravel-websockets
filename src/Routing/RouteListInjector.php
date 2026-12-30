@@ -105,10 +105,7 @@ class RouteListInjector
      */
     private static function scanLegacyControllers(): array
     {
-        if (! function_exists('app_path')) {
-            return [];
-        }
-
+        // Outside a Laravel application there is no app_path()
         try {
             $base = app_path('Websocket/Controllers');
         } catch (\Throwable) {
@@ -136,13 +133,9 @@ class RouteListInjector
                 continue;
             }
 
-            try {
-                $reflection = new \ReflectionClass($className);
-            } catch (\Throwable) {
-                continue;
-            }
+            $reflection = new \ReflectionClass($className);
 
-            if ($reflection->isAbstract() || $reflection->isInterface()) {
+            if ($reflection->isAbstract()) {
                 continue;
             }
 
@@ -171,17 +164,11 @@ class RouteListInjector
 
     private static function classNeedsAuth(string $class): bool
     {
-        try {
-            $reflection = new \ReflectionClass($class);
-        } catch (\Throwable) {
-            return true;
-        }
+        $reflection = new \ReflectionClass($class);
 
         if (! $reflection->hasProperty('need_auth')) {
             return true; // base default
         }
-
-        $prop = $reflection->getProperty('need_auth');
 
         // Try to read default value (works whether the property is public
         // or protected, because we're reading the declared default, not

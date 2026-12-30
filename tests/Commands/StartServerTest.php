@@ -12,7 +12,7 @@ class StartServerTest extends TestCase
             $this->loop->stop();
         });
 
-        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--port' => 6001]);
+        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--host' => '127.0.0.1', '--port' => 0]);
 
         $this->assertTrue(true);
     }
@@ -28,7 +28,7 @@ class StartServerTest extends TestCase
             $this->loop->stop();
         });
 
-        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--port' => 6002]);
+        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--host' => '127.0.0.1', '--port' => 0]);
 
         $this->assertTrue(true);
     }
@@ -44,7 +44,7 @@ class StartServerTest extends TestCase
             $this->loop->stop();
         });
 
-        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--port' => 6003]);
+        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--host' => '127.0.0.1', '--port' => 0]);
 
         $this->assertTrue(true);
     }
@@ -86,7 +86,7 @@ class StartServerTest extends TestCase
             $this->loop->stop();
         });
 
-        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--port' => 6004, '--soft' => true]);
+        $this->artisan('websockets:serve', ['--loop' => $this->loop, '--debug' => true, '--host' => '127.0.0.1', '--port' => 0, '--soft' => true]);
 
         $this->assertSame([], $errors, 'The soft shutdown logged errors.');
         $this->assertFalse($stoppedBySafetyNet, 'The soft shutdown never stopped the event loop.');

@@ -15,7 +15,7 @@ Plug-and-play WebSockets for Laravel with a Pusher-compatible protocol, async fo
 - **`#[Websocket]` attribute on regular HTTP controllers** — turn any controller method into a WebSocket-callable endpoint with one annotation, no second class to maintain
 - **Async processing** — incoming messages are handled in `pcntl_fork` child processes, so a slow handler never blocks the event loop
 - **Broadcast from anywhere** — `ws_broadcast()`, `ws_whisper()`, `ws_broadcast_except()` helpers and a static `WebsocketService` API let any controller, job, or service push events to any channel
-- **Multiple channel types** — public, `private-*`, `presence-*`, and `open-presence-*` channels with the standard auth handshake
+- **Multiple channel types** — public, `private-*`, `presence-*`, and `openpresence-*` channels with the standard auth handshake
 - **Live ops tooling** — `php artisan websockets:watch` renders connection counts, authenticated users, and per-channel connections, refreshing every second:
 
   ```
@@ -134,7 +134,7 @@ php artisan websocket:restart-hard        # signal-based force restart
 | Public           | *(none)*           | Anyone can subscribe                                                 |
 | Private          | `private-`         | Server-signed auth required                                          |
 | Presence         | `presence-`        | Auth required, tracks user list, broadcasts join/leave               |
-| Open Presence    | `open-presence-`   | Presence semantics without the auth signature — useful for guests   |
+| Open Presence    | `openpresence-`    | Presence semantics without the auth signature, for guests            |
 
 ## Testing
 
@@ -150,8 +150,13 @@ $connection->assertSentEvent('websocket.pong');
 ```
 
 ```bash
-vendor/bin/phpunit --exclude-group=stability,stress,integration,requires-server
+composer test            # all tests, about three minutes
+composer test:coverage   # the same, fails below 100 % line coverage (needs pcov or Xdebug)
 ```
+
+Some tests need a Redis server. They look for it at `REDIS_HOST` and `REDIS_PORT` (`127.0.0.1:6379`) and are skipped
+without one, so the coverage check needs it. An empty one is enough: `docker run --rm -p 6399:6379 redis:7-alpine`, then
+`REDIS_PORT=6399 composer test:coverage`.
 
 ## Documentation
 

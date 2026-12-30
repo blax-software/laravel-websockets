@@ -21,6 +21,11 @@ class IpcCache
     private static ?string $baseDir = null;
 
     /**
+     * RAM-backed directory (tmpfs), used when it is writable
+     */
+    private static string $ramDir = '/dev/shm';
+
+    /**
      * Whether we're using tmpfs (RAM-backed)
      */
     private static ?bool $isTmpfs = null;
@@ -35,8 +40,8 @@ class IpcCache
         }
 
         // Prefer /dev/shm (RAM-backed on Linux)
-        if (is_dir('/dev/shm') && is_writable('/dev/shm')) {
-            self::$baseDir = '/dev/shm/laravel-ws-ipc';
+        if (is_dir(self::$ramDir) && is_writable(self::$ramDir)) {
+            self::$baseDir = self::$ramDir . '/laravel-ws-ipc';
             self::$isTmpfs = true;
         } else {
             // Fall back to /tmp (may or may not be tmpfs)

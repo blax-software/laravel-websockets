@@ -316,8 +316,10 @@ class ChannelManager extends LocalChannelManager
     public function removeObsoleteConnections() : PromiseInterface
     {
         $lock = $this->lock();
+        $locked = false;
         try {
-            $lock->get(function () {
+            $lock->get(function () use (&$locked) {
+                $locked = true;
                 $this->getConnectionsFromSet(0, (int) now()->subMinutes(2)->format('U'))
                     ->then(function ($staleRedisConnections) {
                         // Cross-check against local connection state before unsubscribing.
@@ -364,6 +366,13 @@ class ChannelManager extends LocalChannelManager
                         });
                     });
             });
+
+            // Another server on this Redis has the lock: leave it to the next
+            // run. The parent takes the same lock, gets false instead of a
+            // promise, and its TypeError would stop the server.
+            if (! $locked) {
+                return Helpers::createFulfilledPromise(false);
+            }
 
             return parent::removeObsoleteConnections();
         } finally {

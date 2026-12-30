@@ -39,12 +39,23 @@ class RestartHard extends Command
 
     protected $description = 'Force-restart the WebSocket server by sending a signal directly to the process (more reliable than cache-poll signals).';
 
+    /**
+     * Waits the given number of microseconds. A property, so that a test can
+     * stand in for the clock.
+     *
+     * @var callable
+     */
+    protected $usleep = 'usleep';
+
     public function handle(): int
     {
+        // Only without ext-posix.
+        // @codeCoverageIgnoreStart
         if (! function_exists('posix_kill')) {
             $this->error('posix extension is required for websocket:restart-hard.');
             return self::FAILURE;
         }
+        // @codeCoverageIgnoreEnd
 
         $timeout = max(1, (int) $this->option('timeout'));
         $signalName = strtoupper((string) $this->option('signal'));
@@ -91,10 +102,10 @@ class RestartHard extends Command
         // conditions matter: the old one must release the port before the
         // new one can bind, and the new one must come up for us to call
         // this a successful restart.
-        $deadline = microtime(true) + $timeout;
+        $deadline = now()->addSeconds($timeout);
         $newPid = null;
-        while (microtime(true) < $deadline) {
-            usleep(500_000);
+        while (now()->lt($deadline)) {
+            ($this->usleep)(500_000);
 
             $currentPid = $this->findPid($pattern);
             if ($currentPid !== null && $currentPid !== $beforePid) {
@@ -128,9 +139,13 @@ class RestartHard extends Command
      * one we want to signal. SIGTERM on the parent unwinds the loop; the
      * children get cleaned up by the parent's shutdown.
      */
-    private function findPid(string $pattern): ?int
+    protected function findPid(string $pattern): ?int
     {
-        $cmd = sprintf('pgrep -o -f %s 2>/dev/null', escapeshellarg($pattern));
+        // exec: the shell PHP starts carries the pattern in its own command
+        // line. Without a server, pgrep found that shell and the command
+        // failed on a process that was already gone; while waiting for the new
+        // server, it could take the shell for it.
+        $cmd = sprintf('exec pgrep -o -f %s 2>/dev/null', escapeshellarg($pattern));
         $output = [];
         $rc = 0;
         exec($cmd, $output, $rc);

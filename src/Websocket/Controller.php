@@ -409,14 +409,6 @@ class Controller
             'channel' => $channel ?? $this->channel->getName(),
         ];
 
-        // if payload only contains key "data"
-        if (
-            count($p) === 1
-            && isset($payload['data'])
-        ) {
-            $p['data'] = $payload['data'];
-        }
-
         // Pre-encode once (avoid repeated encoding)
         $encoded = json_encode($p);
 
@@ -435,14 +427,6 @@ class Controller
             'data' => $payload,
             'channel' => $channel ?? $this->channel->getName(),
         ];
-
-        // if payload only contains key "data"
-        if (
-            count($p) === 1
-            && isset($payload['data'])
-        ) {
-            $p['data'] = $payload['data'];
-        }
 
         // Pre-encode once (avoid repeated encoding)
         $encoded = json_encode($p);
@@ -466,22 +450,11 @@ class Controller
         $p = [
             'event' => ($event ?? $this->event) . ':error',
             'data' => $payload,
-            'channel' => $channel ?? $this->channel->getName(),
+            'channel' => $channel ?? $this->channel?->getName(),
         ];
 
-        // if payload only contains key "data"
-        if (
-            count($p) === 1
-            && isset($payload['data'])
-        ) {
-            $p['data'] = $payload['data'];
-        }
-
         // get line from where this is called from
-        $trace = debug_backtrace();
-        $p['data']['trace'] = $trace
-            ? $trace[0]['line']
-            : null;
+        $p['data']['trace'] = debug_backtrace()[0]['line'];
 
         Log::channel('websocket')->error('Send error: ' . @$p['data']['message'], $p);
 
@@ -695,21 +668,18 @@ class Controller
         ControllerResolver::scanControllers();
 
         $result = [];
-        $seen = [];
 
         // Scan app controllers directory
-        $appPath = function_exists('app_path')
-            ? app_path('Websocket/Controllers')
-            : null;
+        $appPath = app_path('Websocket/Controllers');
 
-        if ($appPath && is_dir($appPath)) {
-            self::scanControllersInPath($appPath, '\\App\\Websocket\\Controllers\\', $result, $seen);
+        if (is_dir($appPath)) {
+            self::scanControllersInPath($appPath, '\\App\\Websocket\\Controllers\\', $result);
         }
 
         // Scan vendor controllers
         $vendorPath = __DIR__ . '/Controllers';
         if (is_dir($vendorPath)) {
-            self::scanControllersInPath($vendorPath, '\\BlaxSoftware\\LaravelWebSockets\\Websocket\\Controllers\\', $result, $seen);
+            self::scanControllersInPath($vendorPath, '\\BlaxSoftware\\LaravelWebSockets\\Websocket\\Controllers\\', $result);
         }
 
         return [
@@ -725,7 +695,6 @@ class Controller
         string $path,
         string $namespace,
         array &$result,
-        array &$seen,
         string $subNamespace = ''
     ): void {
         $iterator = new \DirectoryIterator($path);
@@ -738,7 +707,6 @@ class Controller
                     $item->getPathname(),
                     $namespace,
                     $result,
-                    $seen,
                     $subNamespace . $item->getFilename() . '\\'
                 );
             } elseif ($item->isFile() && $item->getExtension() === 'php') {
@@ -746,8 +714,6 @@ class Controller
                 if (! str_ends_with($className, 'Controller')) continue;
 
                 $fullClass = $namespace . $subNamespace . $className;
-                if (isset($seen[$fullClass])) continue;
-                $seen[$fullClass] = true;
 
                 try {
                     if (! class_exists($fullClass, true)) continue;

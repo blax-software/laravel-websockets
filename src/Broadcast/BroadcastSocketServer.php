@@ -148,7 +148,9 @@ class BroadcastSocketServer
                 // Channel doesn't exist or no subscribers - still success
                 $connection->write(json_encode(['success' => true, 'warning' => 'No channel subscribers']) . "\n");
             }
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            // Errors too: a TypeError from a malformed payload would leave the
+            // event loop and end the whole server.
             Log::error('[BroadcastSocket] Error handling message: ' . $e->getMessage());
             $connection->write(json_encode(['success' => false, 'error' => $e->getMessage()]) . "\n");
         }

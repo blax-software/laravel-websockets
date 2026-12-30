@@ -76,14 +76,16 @@ final class ChildFatalErrorGuard
 
     /**
      * @internal called by PHP at shutdown
+     *
+     * @param  array{type: int, message: string, file: string, line: int}|null  $error  the error to react to, the last one by default
      */
-    public function handleShutdown(): void
+    public function handleShutdown(?array $error = null): void
     {
         if (! $this->armed) {
             return;
         }
 
-        $error = error_get_last();
+        $error ??= error_get_last();
 
         if ($error === null || ! in_array($error['type'], self::FATAL_ERROR_TYPES, true)) {
             return;

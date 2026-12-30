@@ -34,6 +34,14 @@ class WatchStats extends Command
 
     protected $description = 'Live WebSocket stats display — refreshes every second until Ctrl+C. Pass -v to expand each channel into per-connection rows (socket id, user, duration).';
 
+    /**
+     * Waits the given number of seconds. A property, so that a test can stand
+     * in for the clock.
+     *
+     * @var callable
+     */
+    protected $sleep = 'sleep';
+
     public function handle(): int
     {
         $interval = max(1, (int) $this->option('interval'));
@@ -48,7 +56,7 @@ class WatchStats extends Command
             $restore = function () {
                 $this->output->write("\033[?25h");
                 $this->newLine();
-                exit(0);
+                $this->terminate();
             };
             pcntl_signal(SIGINT, $restore);
             pcntl_signal(SIGTERM, $restore);
@@ -67,13 +75,21 @@ class WatchStats extends Command
 
                 $this->renderStats($verbose);
 
-                sleep($interval);
+                ($this->sleep)($interval);
             }
         } finally {
             $this->output->write("\033[?25h"); // always restore cursor
         }
+    }
 
-        return 0; // @phpstan-ignore-line
+    /**
+     * End the process after Ctrl+C or a kill. The loop above has no other end.
+     *
+     * @codeCoverageIgnore exit() would end the test run
+     */
+    protected function terminate(): void
+    {
+        exit(0);
     }
 
     protected function renderStats(bool $verbose): void

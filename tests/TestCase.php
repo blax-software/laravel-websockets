@@ -2,6 +2,7 @@
 
 namespace BlaxSoftware\LaravelWebSockets\Test;
 
+use BlaxSoftware\LaravelWebSockets\ChannelManagers\LocalChannelManager;
 use BlaxSoftware\LaravelWebSockets\Contracts\ChannelManager;
 use BlaxSoftware\LaravelWebSockets\Facades\WebSocketRouter;
 use BlaxSoftware\LaravelWebSockets\Helpers;
@@ -77,6 +78,11 @@ abstract class TestCase extends Orchestra
     protected $replicationMode = 'local';
 
     /**
+     * @see runtimePath()
+     */
+    private static ?string $runtimePath = null;
+
+    /**
      * {@inheritdoc}
      */
     public function setUp(): void
@@ -144,6 +150,33 @@ abstract class TestCase extends Orchestra
         if ($this->server) {
             $this->server->socket->close();
         }
+
+        // websockets:serve leaves its signal handlers behind. They would reap
+        // the children of later tests, and keep the run alive on Ctrl+C.
+        \BlaxSoftware\LaravelWebSockets\Server\ChildProcesses::restoreDefaultSignals();
+    }
+
+    /**
+     * A directory for the files of this test run: the SQLite database and the
+     * broadcast socket. One per process, so two runs in the same checkout do
+     * not write into each other's database. Removed when the run ends; forked
+     * children leave it alone.
+     */
+    protected static function runtimePath(string $file = ''): string
+    {
+        if (self::$runtimePath === null) {
+            $owner = getmypid();
+            self::$runtimePath = sys_get_temp_dir() . '/lws-tests-' . $owner . '-' . bin2hex(random_bytes(3));
+            mkdir(self::$runtimePath, 0700, true);
+
+            register_shutdown_function(static function (string $path) use ($owner) {
+                if (getmypid() === $owner) {
+                    (new \Illuminate\Filesystem\Filesystem)->deleteDirectory($path);
+                }
+            }, self::$runtimePath);
+        }
+
+        return self::$runtimePath . ($file === '' ? '' : '/' . $file);
     }
 
     /**
@@ -168,9 +201,11 @@ abstract class TestCase extends Orchestra
 
         $app['config']->set('database.connections.sqlite', [
             'driver' => 'sqlite',
-            'database' => __DIR__ . '/database.sqlite',
+            'database' => static::runtimePath('database.sqlite'),
             'prefix' => '',
         ]);
+
+        $app['config']->set('websockets.broadcast_socket', static::runtimePath('broadcast.sock'));
 
         $app['config']->set('broadcasting.connections.websockets', [
             'driver' => 'pusher',
@@ -301,7 +336,8 @@ abstract class TestCase extends Orchestra
         $this->app->singleton(ChannelManager::class, function () {
             $mode = config('websockets.replication.mode', $this->replicationMode);
 
-            $class = config("websockets.replication.modes.{$mode}.channel_manager");
+            // As websockets:serve does for a mode without a usable manager.
+            $class = config("websockets.replication.modes.{$mode}.channel_manager") ?? LocalChannelManager::class;
 
             return new $class($this->loop, Mocks\RedisFactory::class);
         });
@@ -355,14 +391,26 @@ abstract class TestCase extends Orchestra
         return $connection;
     }
 
+    /**
+     * Connect a real WebSocket client. Not with \Ratchet\Client\connect(): that
+     * one runs the loop again when the process ends, and never returns while
+     * a server is still listening on it.
+     */
+    protected function connectClient(string $url, array $headers = [], ?LoopInterface $loop = null): PromiseInterface
+    {
+        return (new \Ratchet\Client\Connector($loop ?? $this->loop))($url, [], $headers);
+    }
+
     protected function joinWebSocketServer(array $channelsToJoin = [], string $appKey = 'TestKey', array $headers = [])
     {
         $promise = new Deferred();
 
-        \Ratchet\Client\connect("ws://localhost:4000/app/{$appKey}", [], [], $this->loop)->then(function ($conn) use ($promise) {
+        $this->connectClient($this->serverUrl("/app/{$appKey}"), $headers)->then(function ($conn) use ($promise) {
             $conn->on('message', function ($msg) use ($promise) {
                 $promise->resolve($msg);
             });
+        }, function ($error) use ($promise) {
+            $promise->reject($error);
         });
 
         return $promise->promise();
@@ -538,11 +586,35 @@ abstract class TestCase extends Orchestra
      */
     protected function resetDatabase()
     {
-        file_put_contents(__DIR__ . '/database.sqlite', null);
+        file_put_contents(static::runtimePath('database.sqlite'), null);
+    }
+
+    /**
+     * Skip a test that needs a Redis server, unless one answers at REDIS_HOST
+     * and REDIS_PORT. No environment switch is needed.
+     */
+    protected function requireRedis(): void
+    {
+        if (! extension_loaded('redis')) {
+            $this->markTestSkipped('ext-redis is not installed.');
+        }
+
+        $host = config('database.redis.default.host');
+        $port = config('database.redis.default.port');
+
+        if (! $socket = @fsockopen($host, (int) $port, $code, $error, 0.2)) {
+            $this->markTestSkipped("No Redis at {$host}:{$port} (set REDIS_HOST and REDIS_PORT).");
+        }
+
+        fclose($socket);
     }
 
     protected function runOnlyOnRedisReplication()
     {
+        if (! class_exists(\BlaxSoftware\LaravelWebSockets\ChannelManagers\RedisChannelManager::class)) {
+            $this->markTestSkipped('Tests the Redis replication (RedisChannelManager, AsyncRedisQueue), which commit 093bbe3 removed from the package.');
+        }
+
         if ($this->replicationMode !== 'redis') {
             $this->markTestSkipped('Skipped test because the replication mode is not set to Redis.');
         }
@@ -570,27 +642,30 @@ abstract class TestCase extends Orchestra
     }
 
     /**
-     * Skip tests that require a real WebSocket server connection.
-     * These tests need port 4000 to be available and may timeout in CI environments.
+     * Skip tests that listen on a real socket when they are switched off.
+     * The server takes a free port of 127.0.0.1, so nothing can be in its way.
      */
     protected function skipIfServerUnavailable()
     {
-        // Check if port 4000 is available by trying to create a socket
-        $socket = @fsockopen('127.0.0.1', 4000, $errno, $errstr, 0.1);
-        if ($socket) {
-            fclose($socket);
-            // Port is already in use by another process
-            $this->markTestSkipped('Port 4000 is already in use - cannot run server integration tests');
-        }
-
-        // Skip in CI or if explicitly disabled
-        if (getenv('SKIP_SERVER_TESTS') || getenv('CI')) {
-            $this->markTestSkipped('Server integration tests are disabled (SKIP_SERVER_TESTS or CI environment)');
+        if (filter_var(getenv('SKIP_SERVER_TESTS'), FILTER_VALIDATE_BOOLEAN)) {
+            $this->markTestSkipped('Server integration tests are disabled (SKIP_SERVER_TESTS)');
         }
     }
+
+    /**
+     * The address of the server started with startServer().
+     */
+    protected function serverUrl(string $path = ''): string
+    {
+        return str_replace('tcp://', 'ws://', $this->server->socket->getAddress()) . $path;
+    }
+
+    /**
+     * Start a real server on a free port, see serverUrl().
+     */
     protected function startServer()
     {
-        $server = new ServerFactory('0.0.0.0', 4000);
+        $server = new ServerFactory('127.0.0.1', 0);
 
         WebSocketRouter::registerRoutes();
 

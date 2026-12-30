@@ -124,10 +124,6 @@ class BroadcastClient
      */
     protected function isSocketValid(): bool
     {
-        if ($this->socket === null) {
-            return false;
-        }
-
         // Check if socket is still open
         $meta = @stream_get_meta_data($this->socket);
         if ($meta === false || ($meta['eof'] ?? false)) {
@@ -228,19 +224,11 @@ class BroadcastClient
      */
     protected function readResponse(): ?array
     {
-        if ($this->socket === null) {
-            return null;
-        }
-
         // Try to read with timeout
         $data = @fgets($this->socket, 8192);
 
         if ($data === false) {
-            // Check if it's a timeout or error
-            $meta = @stream_get_meta_data($this->socket);
-            if (($meta['timed_out'] ?? false) || ($meta['eof'] ?? false)) {
-                return null;
-            }
+            // Timed out, or the server closed the connection
             return null;
         }
 

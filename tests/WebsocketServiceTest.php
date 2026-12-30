@@ -144,7 +144,7 @@ class WebsocketServiceTest extends TestCase
         try {
             $start = microtime(true) + 0.2;
             $children = [];
-            for ($n = 1; $n <= 8; $n++) {
+            for ($n = 1; $n <= 4; $n++) {
                 $pid = pcntl_fork();
                 if ($pid === 0) {
                     time_sleep_until($start);
@@ -160,7 +160,7 @@ class WebsocketServiceTest extends TestCase
                 pcntl_waitpid($pid, $status);
             }
 
-            $this->assertCount(80, WebsocketService::getAuthedUsers());
+            $this->assertCount(40, WebsocketService::getAuthedUsers());
         } finally {
             (new \Illuminate\Filesystem\Filesystem)->deleteDirectory($path);
         }

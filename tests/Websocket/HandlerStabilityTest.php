@@ -21,7 +21,7 @@ use Carbon\Carbon;
  * - Server accepts any prefix (websocket.*, pusher.*, pusher:*, etc.)
  *
  * Groups (run subsets with --group / --exclude-group):
- *   @group stability       — Real-time tests using event loop timers (4+ minutes)
+ *   @group stability       Connection longevity, with simulated time
  *   @group stress          — Sustained load tests (10-30s each)
  *   @group error-isolation — Fast behavioral tests for error containment
  *   @group protocol        — Fast behavioral tests for protocol correctness
@@ -69,19 +69,12 @@ class HandlerStabilityTest extends TestCase
     // =========================================================================
 
     /**
-     * Runs for 4 REAL minutes (240 seconds) with:
-     * - Client heartbeat every 20s (real frontend interval)
-     * - Server cleanup cycle every 10s (removeObsoleteConnections, 120s threshold)
-     * - Subscription verification every 60s
+     * Four minutes of a connection's life, one simulated second at a time:
+     * - client heartbeat every 20s (real frontend interval)
+     * - server cleanup every 10s (removeObsoleteConnections, 120s threshold)
      *
-     * The connection must survive all 24 cleanup cycles.
-     *
-     * NOTE: Cannot use $this->loop->addPeriodicTimer() because the test's
-     * PromiseResolver mock calls Block\await() which always invokes
-     * $loop->stop() on resolve — killing the outer event loop. Instead we
-     * use manual timing with usleep() which is equally realistic.
-     *
-     * @group stability
+     * Time passes by ageing lastPongedAt, the only clock the cleanup looks at.
+     * A real four-minute run outlived the time limit of the whole suite.
      */
     public function test_connection_survives_four_minutes_with_periodic_pings()
     {
@@ -90,70 +83,31 @@ class HandlerStabilityTest extends TestCase
         $connection = $this->newActiveConnection(['websocket']);
         $connection->assertSentEvent('websocket.connection_established');
         $connection->assertSentEvent('websocket_internal.subscription_succeeded');
-        $connection->resetEvents();
 
-        $pingsSent = 0;
-        $pongsSeen = 0;
-        $cleanupRuns = 0;
-        $subscriptionChecks = 0;
+        for ($second = 1; $second <= 240; $second++) {
+            $connection->lastPongedAt--;
 
-        $duration = 240; // seconds (4 minutes)
-        $startTime = time();
-        $endTime = $startTime + $duration;
-        $nextPing = $startTime + 20;
-        $nextCleanup = $startTime + 10;
-
-        while (time() < $endTime) {
-            $now = time();
-
-            // Server cleanup cycle every 10s
-            if ($now >= $nextCleanup) {
+            if ($second % 10 === 0) {
                 $this->channelManager->removeObsoleteConnections();
-                $cleanupRuns++;
-                $nextCleanup = $now + 10;
-
-                // Every 6th cleanup (~60s), deep-verify subscription is intact
-                if ($cleanupRuns % 6 === 0) {
-                    $channel = $this->channelManager->find('1234', 'websocket');
-                    $this->assertNotNull($channel, "Channel gone at cleanup #{$cleanupRuns} (~" . ($cleanupRuns * 10) . "s)");
-                    $this->assertTrue(
-                        $channel->hasConnection($connection),
-                        "Connection removed at cleanup #{$cleanupRuns} (~" . ($cleanupRuns * 10) . "s)"
-                    );
-                    $subscriptionChecks++;
-                }
+                $this->assertTrue(
+                    (bool) $this->channelManager->find('1234', 'websocket')?->hasConnection($connection),
+                    "Connection removed by the cleanup after {$second}s"
+                );
             }
 
-            // Client heartbeat every 20s
-            if ($now >= $nextPing) {
+            if ($second % 20 === 0) {
                 $connection->resetEvents();
                 $this->wsHandler->onMessage($connection, $this->pingMsg);
-                $pingsSent++;
-
-                $pong = collect($connection->sentData)->firstWhere('event', 'websocket.pong');
-                $this->assertNotNull($pong, "Ping #{$pingsSent} at ~" . ($pingsSent * 20) . "s should get pong");
-                $pongsSeen++;
-                $nextPing = $now + 20;
+                $connection->assertSentEvent('websocket.pong');
             }
-
-            usleep(500000); // 500ms sleep — low CPU, ≤0.5s timing jitter
         }
 
-        // Post-run assertions (thresholds based on $duration)
-        $expectedPings = max(1, intdiv($duration, 20) - 1);
-        $expectedCleanups = max(1, intdiv($duration, 10) - 1);
-        $expectedSubChecks = max(0, intdiv($cleanupRuns, 6));
-
-        $this->assertGreaterThanOrEqual($expectedPings, $pingsSent, "Should send ≥{$expectedPings} pings over {$duration}s (20s interval)");
-        $this->assertEquals($pingsSent, $pongsSeen, 'Every ping must produce a pong');
-        $this->assertGreaterThanOrEqual($expectedCleanups, $cleanupRuns, "Cleanup should run ≥{$expectedCleanups} times (10s interval)");
-        if ($duration >= 60) {
-            $this->assertGreaterThanOrEqual(1, $subscriptionChecks, 'Should deep-verify subscription ≥1 time');
+        // The same clock without heartbeats: it is the pings that kept it.
+        for ($second = 1; $second <= 130; $second++) {
+            $connection->lastPongedAt--;
         }
-
-        $channel = $this->channelManager->find('1234', 'websocket');
-        $this->assertNotNull($channel, 'Channel must exist after 4 minutes');
-        $this->assertTrue($channel->hasConnection($connection), 'Connection must be subscribed after 4 minutes');
+        $this->channelManager->removeObsoleteConnections();
+        $this->assertNull($this->channelManager->find('1234', 'websocket'));
     }
 
     /**
@@ -162,7 +116,7 @@ class HandlerStabilityTest extends TestCase
      *
      * Uses Carbon time manipulation to test the 120s threshold logic
      * without waiting 2+ real minutes. The 4-minute test above covers
-     * real-time survival; this test isolates the cleanup decision logic.
+     * survival over time; this test isolates the cleanup decision logic.
      *
      * @group stability
      */

@@ -13,6 +13,14 @@ class ServerInfo extends Command
 
     protected $description = 'Show WebSocket server connection info, URL, and frontend secrets.';
 
+    /**
+     * Waits the given number of seconds. A property, so that a test can stand
+     * in for the clock.
+     *
+     * @var callable
+     */
+    protected $sleep = 'sleep';
+
     public function handle()
     {
         if ($this->option('live')) {
@@ -155,9 +163,7 @@ class ServerInfo extends Command
 
             $this->renderStats();
 
-            sleep($interval);
+            ($this->sleep)($interval);
         }
-
-        return 0; // @phpstan-ignore-line
     }
 }

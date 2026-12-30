@@ -98,9 +98,12 @@ final class ChildProcesses
      */
     public static function reapExited(): int
     {
+        // Only without ext-pcntl.
+        // @codeCoverageIgnoreStart
         if (! function_exists('pcntl_waitpid')) {
             return 0;
         }
+        // @codeCoverageIgnoreEnd
 
         $reaped = 0;
         while (($pid = pcntl_waitpid(-1, $status, WNOHANG)) > 0) {
@@ -131,9 +134,12 @@ final class ChildProcesses
     {
         $stats = ['terminated' => 0, 'killed' => 0, 'remaining' => 0];
 
+        // Only without ext-pcntl.
+        // @codeCoverageIgnoreStart
         if (! function_exists('pcntl_waitpid')) {
             return $stats;
         }
+        // @codeCoverageIgnoreEnd
 
         self::$terminating = true;
 
@@ -300,9 +306,12 @@ final class ChildProcesses
      */
     public static function restoreDefaultSignals(): void
     {
+        // Only without ext-pcntl.
+        // @codeCoverageIgnoreStart
         if (! function_exists('pcntl_signal')) {
             return;
         }
+        // @codeCoverageIgnoreEnd
 
         $signals = [];
         foreach (self::SERVER_SIGNALS as $name) {
@@ -410,7 +419,8 @@ final class ChildProcesses
             return @posix_kill($pid, $signal);
         }
 
-        return false;
+        // Only without ext-posix.
+        return false; // @codeCoverageIgnore
     }
 
     /**
@@ -418,9 +428,12 @@ final class ChildProcesses
      */
     private static function blockSigchld(): ?array
     {
+        // Only without ext-pcntl.
+        // @codeCoverageIgnoreStart
         if (! function_exists('pcntl_sigprocmask') || ! defined('SIGCHLD')) {
             return null;
         }
+        // @codeCoverageIgnoreEnd
 
         $previous = [];
 
@@ -465,7 +478,8 @@ final class ChildProcesses
 
             $property = $class->getProperty($name);
             if (PHP_VERSION_ID < 80100) {
-                $property->setAccessible(true);
+                // PHP 8.0 only.
+                $property->setAccessible(true); // @codeCoverageIgnore
             }
 
             if (! $property->isInitialized($server)) {

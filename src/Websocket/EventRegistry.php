@@ -155,11 +155,7 @@ class EventRegistry
 
     private static function indexClass(string $class, string $baseNamespace): void
     {
-        try {
-            $reflection = new ReflectionClass($class);
-        } catch (\Throwable) {
-            return;
-        }
+        $reflection = new ReflectionClass($class);
 
         if ($reflection->isAbstract() || $reflection->isInterface()) {
             return;
@@ -295,15 +291,7 @@ class EventRegistry
             return $out;
         }
 
-        $base = function_exists('app_path')
-            ? app_path('Http/Controllers')
-            : (defined('\\BASE_PATH') ? constant('\\BASE_PATH') . '/app/Http/Controllers' : null);
-
-        if (! $base) {
-            return [];
-        }
-
-        return [$base => 'App\\Http\\Controllers\\'];
+        return [app_path('Http/Controllers') => 'App\\Http\\Controllers\\'];
     }
 
     /**
@@ -312,10 +300,6 @@ class EventRegistry
      */
     private static function inferNamespace(string $path): string
     {
-        if (! function_exists('app_path')) {
-            return 'App\\';
-        }
-
         try {
             $appPath = app_path();
         } catch (\Throwable) {

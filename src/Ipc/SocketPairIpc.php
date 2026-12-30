@@ -50,7 +50,7 @@ class SocketPairIpc
         $instance->loop = $loop;
 
         // Create Unix socket pair
-        if (!socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets)) {
+        if (!@socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets)) {
             throw new \RuntimeException('Failed to create socket pair: ' . socket_strerror(socket_last_error()));
         }
 
@@ -84,7 +84,8 @@ class SocketPairIpc
         $this->stream = socket_export_stream($this->sockets[0]);
 
         if ($this->stream === false) {
-            throw new \RuntimeException('Failed to export socket as stream');
+            // Only when PHP can't allocate the stream.
+            throw new \RuntimeException('Failed to export socket as stream'); // @codeCoverageIgnore
         }
 
         // Buffer for handling partial reads

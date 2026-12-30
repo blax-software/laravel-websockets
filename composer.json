@@ -37,7 +37,7 @@
     ],
     "require": {
         "php": ">=8.0",
-        "blax-software/websocket-ratchet": "dev-master",
+        "blax-software/websocket-ratchet": "^0.5|dev-master",
         "clue/reactphp-sqlite": "^1.0",
         "clue/redis-react": "^2.6",
         "doctrine/dbal": "^2|^3|^4",
@@ -64,7 +64,8 @@
         "laravel/legacy-factories": "^1.1",
         "orchestra/testbench-browser-kit": "^7.0",
         "phpunit/phpunit": "^9.0",
-        "ratchet/pawl": "^0.3"
+        "ratchet/pawl": "^0.3",
+        "rregeer/phpunit-coverage-check": "^0.3.1"
     },
     "suggest": {
         "ext-pcntl": "Running the server needs pcntl to listen to command signals and soft-shutdown.",
@@ -85,7 +86,11 @@
         }
     },
     "scripts": {
-        "test": "php -d error_reporting=22519 vendor/bin/phpunit"
+        "test": "php -d error_reporting=22519 vendor/bin/phpunit",
+        "test:coverage": [
+            "@php -d error_reporting=22519 -d pcov.enabled=1 -d pcov.directory=. -d memory_limit=1G vendor/bin/phpunit --coverage-clover build/clover.xml",
+            "@php vendor/bin/coverage-check build/clover.xml 100"
+        ]
     },
     "config": {
         "sort-packages": true
