@@ -117,6 +117,20 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Exceptions written for the client
+    |--------------------------------------------------------------------------
+    |
+    | With a crash_message set, the message of these classes (and of what
+    | extends them) still reaches the client: a limit that is used up, a
+    | right that is missing. ValidationException always does.
+    |
+    */
+    'client_exceptions' => [
+        // App\Exceptions\UserFacingException::class,
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Shutdown: running fork children
     |--------------------------------------------------------------------------
     |

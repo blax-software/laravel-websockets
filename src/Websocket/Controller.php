@@ -236,12 +236,16 @@ class Controller
         }
     }
 
-    /** What the client reads of an uncaught exception (config websockets.crash_message). */
+    /** What the client reads of an uncaught exception (config websockets.crash_message and client_exceptions). */
     public static function clientMessage(\Throwable $e): string
     {
-        return $e instanceof \Illuminate\Validation\ValidationException
-            ? $e->getMessage()
-            : (config('websockets.crash_message') ?? $e->getMessage());
+        foreach ([\Illuminate\Validation\ValidationException::class, ...config('websockets.client_exceptions', [])] as $writtenForClients) {
+            if ($e instanceof $writtenForClients) {
+                return $e->getMessage();
+            }
+        }
+
+        return config('websockets.crash_message') ?? $e->getMessage();
     }
 
     /**

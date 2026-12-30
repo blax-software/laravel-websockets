@@ -2,6 +2,13 @@
 
 Releases before 3.1.0 have no entry here; their changes are in the git history.
 
+## 3.2.0 (2026-12-30)
+
+### Added
+
+- `websockets.client_exceptions`: classes whose message is written for the client. With a `crash_message` set, they keep
+  their own text, as `ValidationException` does. Empty by default, so nothing changes until you fill it.
+
 ## 3.1.0 (2026-12-30)
 
 Restart the server with the update.

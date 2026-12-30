@@ -118,6 +118,19 @@ class DispatcherFallbackTest extends TestCase
         );
     }
 
+    /** @test */
+    public function it_tells_the_client_what_an_exception_written_for_clients_says()
+    {
+        $limitUsedUp = new class ('Your 5 calls of today are used up.') extends \DomainException {
+        };
+        config(['websockets.crash_message' => 'Server error']);
+        $this->assertSame('Server error', Controller::clientMessage($limitUsedUp));
+
+        config(['websockets.client_exceptions' => [\DomainException::class]]);
+        $this->assertSame('Your 5 calls of today are used up.', Controller::clientMessage($limitUsedUp));
+        $this->assertSame('Server error', Controller::clientMessage(new \RuntimeException('SQLSTATE[42S02]')));
+    }
+
     // ─────────────────────────────────────────────────────────────────
     // Fallback path
     // ─────────────────────────────────────────────────────────────────
